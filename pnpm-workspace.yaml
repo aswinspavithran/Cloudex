@@ -1,0 +1,10 @@
+packages:
+  - "apps/*"
+
+# Native packages allowed to run install scripts (pnpm 11 blocks lifecycle
+# scripts by default). All are well-known: esbuild's binary, Firebase's
+# optional prebuild step, protobufjs' codegen.
+allowBuilds:
+  esbuild: true
+  "@firebase/util": true
+  protobufjs: true

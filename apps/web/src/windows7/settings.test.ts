@@ -1,0 +1,72 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_SETTINGS,
+  buildHostQuery,
+  hostUrl,
+  loadSettings,
+  sanitizeSettings,
+} from "./settings";
+
+// Minimal localStorage stub for the node test environment.
+const store = new Map<string, string>();
+(globalThis as Record<string, unknown>).localStorage = {
+  getItem: (key: string) => store.get(key) ?? null,
+  setItem: (key: string, value: string) => void store.set(key, value),
+  removeItem: (key: string) => void store.delete(key),
+};
+
+describe("settings", () => {
+  it("falls back to defaults on invalid stored values", () => {
+    const bad = sanitizeSettings({
+      ramMib: 99_999,
+      vramMib: -1,
+      vmRuntime: "nonsense" as never,
+      enableWebGPU: "yes" as never,
+      logLevel: "loud" as never,
+      diskName: 42 as never,
+    });
+    expect(bad.ramMib).toBe(DEFAULT_SETTINGS.ramMib);
+    expect(bad.vramMib).toBe(DEFAULT_SETTINGS.vramMib);
+    expect(bad.vmRuntime).toBe("machine");
+    expect(bad.enableWebGPU).toBe(true);
+    expect(bad.logLevel).toBe("info");
+    expect(bad.diskName).toBeNull();
+  });
+
+  it("builds the locked-override query the Aero host parses", () => {
+    const query = buildHostQuery({
+      ramMib: 2048,
+      vramMib: 64,
+      vmRuntime: "machine",
+      enableWebGPU: true,
+      logLevel: "debug",
+      diskName: "win7.raw",
+    });
+    const params = new URLSearchParams(query);
+    expect(params.get("vm")).toBe("machine");
+    expect(params.get("mem")).toBe("2048");
+    expect(params.get("vram")).toBe("64");
+    expect(params.get("webgpu")).toBe("1");
+    expect(params.get("log")).toBe("debug");
+    expect(params.get("disk")).toBe("win7.raw");
+  });
+
+  it("omits the disk hint when none is selected", () => {
+    const query = buildHostQuery({ ...DEFAULT_SETTINGS, diskName: null });
+    expect(query).not.toContain("disk=");
+  });
+
+  it("hostUrl points at the bring-up host with the query", () => {
+    const url = hostUrl(DEFAULT_SETTINGS);
+    expect(url.startsWith("/win7/bringup.html?")).toBe(true);
+    expect(url).toContain("vm=machine");
+  });
+
+  it("round-trips through localStorage", () => {
+    const settings = { ...DEFAULT_SETTINGS, ramMib: 1024 as 256 | 512 | 1024 | 2048 | 3072, diskName: "a.raw" };
+    localStorage.setItem("cloudex.win7.settings.v1", JSON.stringify(settings));
+    expect(loadSettings()).toEqual(settings);
+    localStorage.removeItem("cloudex.win7.settings.v1");
+    expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
+  });
+});

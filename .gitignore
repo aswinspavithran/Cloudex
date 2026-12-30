@@ -1,0 +1,46 @@
+# --- Node / frontend ---
+node_modules/
+dist/
+*.log
+npm-debug.log*
+coverage/
+.vite/
+.vercel/
+
+# --- Environment (never commit secrets) ---
+.env
+.env.*
+!.env.example
+
+# --- Rust ---
+target/
+
+# --- Virtual disk / OS images: NEVER commit (legal + size) ---
+*.iso
+*.img
+*.raw
+*.vhd
+*.vhdx
+*.vdi
+*.vmdk
+*.qcow2
+*.wim
+*.esd
+*.swm
+*.aerospar
+*.vhdx
+disk-images/
+
+# --- Emulator build artifacts (built from the Aero submodule at build time) ---
+apps/web/public/win7/
+apps/web/public/wasm/
+apps/web/src/wasm/cloudex-bridge/
+
+# --- Test / tooling output ---
+test-results/
+playwright-report/
+.snapshots/
+
+# --- OS junk ---
+.DS_Store
+Thumbs.db

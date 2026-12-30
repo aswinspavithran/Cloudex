@@ -1,0 +1,21 @@
+[package]
+name = "cloudex-emulator"
+description = "Cloudex-OS integration seam over the Aero Windows 7 emulator machine (canonical aero_machine::Machine)."
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92.0"
+license = "MIT"
+publish = false
+
+# This crate is intentionally a SEPARATE workspace: it depends by path on the
+# Aero crates inside the pinned submodule at
+# `infrastructure/windows7/aero`, which is itself an independent Cargo
+# workspace with its own lockfile and toolchain pins.
+[workspace]
+
+[dependencies]
+# Pinned via the git submodule — see infrastructure/windows7/aero and
+# docs/EMULATOR_SETUP.md. The submodule commit is the compatibility contract.
+aero-machine = { path = "../../infrastructure/windows7/aero/crates/aero-machine" }
+
+[dev-dependencies]

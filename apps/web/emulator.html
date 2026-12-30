@@ -1,0 +1,23 @@
+<!doctype html>
+<!--
+  Cloudex-OS — dedicated Windows 7 emulator page.
+
+  This document is served with COOP: same-origin + COEP: require-corp
+  (see vercel.json and apps/web/vite.config.ts) so the embedded Aero host and
+  its Web Workers can use SharedArrayBuffer. It deliberately does NOT load
+  the Firebase SDK: cross-origin isolation is incompatible with the
+  cross-origin auth-popup flow, which the main SPA keeps un-isolated.
+-->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex" />
+    <title>Windows 7 — Cloudex-OS</title>
+  </head>
+  <body>
+    <div id="emulator-root"></div>
+    <script type="module" src="/src/emulator-entry.tsx"></script>
+  </body>
+</html>

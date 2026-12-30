@@ -1,0 +1,15 @@
+[package]
+name = "cloudex-storage"
+description = "Cloudex-OS virtual disk tooling: chunked sparse disk images, raw import/export and MBR inspection."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "cloudex_storage"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cloudex-disk"
+path = "src/bin/cloudex-disk.rs"

@@ -1,0 +1,11 @@
+# Normalize text files; keep binaries byte-exact.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.svg text
+*.wasm binary
+*.bin binary
+*.ico binary
+*.woff binary
+*.woff2 binary

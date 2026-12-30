@@ -1,0 +1,4 @@
+[submodule "infrastructure/windows7/aero"]
+	path = infrastructure/windows7/aero
+	url = https://github.com/wilsonzlin/aero.git
+	shallow = true

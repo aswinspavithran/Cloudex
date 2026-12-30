@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "cloudex-storage",
+    "cloudex-browser-bridge",
+]
+
+# NOTE: `crates/cloudex-emulator` is deliberately NOT a member of this
+# workspace. It depends by path on the Aero crates inside the
+# `infrastructure/windows7/aero` submodule, which is its own independent
+# Cargo workspace; keeping cloudex-emulator as a separate workspace keeps the
+# Cloudex storage/bridge crates buildable without the submodule and without
+# inheriting Aero's dependency resolution.
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92.0"
+license = "MIT"
+
+[profile.release]
+opt-level = 3

@@ -1,0 +1,25 @@
+{
+  "name": "cloudex-os",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Cloudex-OS — a browser-based Windows 7 environment powered by genuine hardware emulation (Aero).",
+  "packageManager": "pnpm@11.5.0",
+  "engines": {
+    "node": ">=24.0.0 <25"
+  },
+  "scripts": {
+    "setup": "bash scripts/setup.sh",
+    "dev": "pnpm -C apps/web dev",
+    "build": "bash infrastructure/windows7/build/build-emulator.sh",
+    "build:web": "pnpm -C apps/web typecheck && pnpm -C apps/web build",
+    "build:web:only": "pnpm -C apps/web build",
+    "build:emulator": "bash infrastructure/windows7/build/build-emulator.sh --skip-web",
+    "build:iso-validator": "bash infrastructure/windows7/build/build-iso-validator.sh",
+    "verify": "bash scripts/check.sh",
+    "test:crates": "cd crates && cargo test --workspace",
+    "test:crates:emulator": "cd crates/cloudex-emulator && cargo test",
+    "test:web": "pnpm -C apps/web test",
+    "typecheck": "pnpm -C apps/web typecheck"
+  }
+}
