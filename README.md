@@ -76,6 +76,18 @@ these results verify), and Aero's full 9,766-test workspace suite (out of scope
 for this milestone's hardware; upstream reports it green except 7 known-failing
 IDE/ATAPI interrupt tests).
 
+## Session 2 results (2026-12-30) — the 7 known failures fixed + automatic installation
+
+| Gate | Result |
+|---|---|
+| The 7 known-failing upstream IDE/ATAPI interrupt tests (root-caused, all test-side — the device model is unchanged) | ✅ fixed via `infrastructure/windows7/patches/0001-*` — full analysis in [infrastructure/windows7/patches/README.md](infrastructure/windows7/patches/README.md) and [docs/WINDOWS7_BROWSER_BOOT_REPORT.md](docs/WINDOWS7_BROWSER_BOOT_REPORT.md) |
+| Upstream suites, patch applied in the pinned submodule: all 8 helper-dependent `aero-pc-platform` test binaries + `aero-machine` (`machine_ide_identify_irq14`, `machine_mmio_pci_and_imcr`) | ✅ 13 + 25 tests green |
+| Cloudex carried copies of the same tests (`crates/cloudex-emulator/tests/upstream_tests/`) | ✅ 35 green (plus 4 crate tests) |
+| Automatic installation system — sparse blank-disk creation (`.img`, OPFS), install-session persistence (refresh-safe, COW-overlay-backed), MBR progress probe through the overlay, install wizard UI, `?hddDisk=`/`?cdDisk=` host mount bridge (patch 0002), OPFS-backend worker-aware capability probe (patch 0003 — fixes a real upstream bug that disabled OPFS on Chromium 143+) | ✅ implemented, `pnpm test:web` 25/25 green |
+| **Browser-level disk hand-off** (`scripts/probe_install_handoff.py`, real Chromium): host selects the `opfs` backend, adopts launcher-seeded OPFS `images/` disks, mounts both HDD + install ISO from the URL hints, mounts persist across reload | ✅ all checks pass |
+| Canonical machine specs in Chromium (rebuilt WASM core + patched harness) | ✅ 4/4 |
+| Windows 7 SP1 boot **in the browser** | ❌ **still not achieved** — and it cannot be attempted in this sandbox: no Windows ISO exists here. The wizard needs a legally obtained Win7 SP1 ISO supplied by the user; every browser-side stage of the pipeline (validate → import → sparse disk → CD-first boot topology → refresh-safe resume → HDD boot) is built and verified except "Windows setup actually runs". See the honest report: [docs/WINDOWS7_BROWSER_BOOT_REPORT.md](docs/WINDOWS7_BROWSER_BOOT_REPORT.md) |
+
 See [docs/EMULATOR_SETUP.md §5](docs/EMULATOR_SETUP.md#5-verification-runs)
 for how to reproduce every number.
 

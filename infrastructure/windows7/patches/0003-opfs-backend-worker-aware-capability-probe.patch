@@ -1,0 +1,114 @@
+diff --git a/apps/web/src/storage/disk_manager.ts b/apps/web/src/storage/disk_manager.ts
+index 411af7b..6475c1e 100644
+--- a/apps/web/src/storage/disk_manager.ts
++++ b/apps/web/src/storage/disk_manager.ts
+@@ -2,6 +2,8 @@ import {
+   clearIdb,
+   clearOpfs,
+   extensionForFormat,
++  hasOpfsSyncAccessHandle,
++  hasOpfsSyncAccessHandleInWorker,
+   pickDefaultBackend,
+   type DiskBackend,
+   type DiskImageMetadata,
+@@ -160,7 +162,18 @@ export class DiskManager {
+   }
+ 
+   static async create(options?: { backend?: DiskBackend }): Promise<DiskManager> {
+-    const backend = options?.backend ?? pickDefaultBackend();
++    // Backend auto-selection must be worker-aware: `createSyncAccessHandle` is
++    // worker-only in the File System standard, so current Chromium no longer
++    // exposes it on the main-thread prototype. Probe the main thread first
++    // (fast path for older browsers), then verify in a worker — the disk
++    // worker is where sync handles are actually used.
++    let backend = options?.backend;
++    if (!backend) {
++      backend =
++        hasOpfsSyncAccessHandle() || (await hasOpfsSyncAccessHandleInWorker())
++          ? "opfs"
++          : pickDefaultBackend();
++    }
+     return new DiskManager({ backend });
+   }
+ 
+diff --git a/apps/web/src/storage/metadata.ts b/apps/web/src/storage/metadata.ts
+index 27f82b0..2c3a390 100644
+--- a/apps/web/src/storage/metadata.ts
++++ b/apps/web/src/storage/metadata.ts
+@@ -303,6 +303,76 @@ export function hasOpfsSyncAccessHandle(): boolean {
+   return typeof createSyncAccessHandle === "function";
+ }
+ 
++let cachedWorkerProbe: Promise<boolean> | null = null;
++
++/**
++ * Probe whether `createSyncAccessHandle()` actually works in a worker.
++ *
++ * The File System standard exposes `createSyncAccessHandle` only in dedicated
++ * and shared workers, and current Chromium (143+) no longer exposes it on the
++ * main-thread `FileSystemFileHandle` prototype. The main-thread feature check
++ * above therefore reports "missing" on exactly the browsers whose disk
++ * workers fully support it, which used to disable the OPFS backend (and with
++ * it the machine runtime's local-disk boot, plus legacy `images/` adoption).
++ *
++ * The probe spawns a short-lived worker that opens a dot-file at the OPFS
++ * root (`/.aero-sync-probe` — outside `images/`, so it is never adopted as a
++ * legacy disk image) and attempts a sync open/close round trip. The result is
++ * cached for the session; failures and timeouts resolve `false`.
++ */
++export function hasOpfsSyncAccessHandleInWorker(): Promise<boolean> {
++  cachedWorkerProbe ??= new Promise<boolean>((resolve) => {
++    if (typeof Worker === "undefined" || !hasOpfs()) {
++      resolve(false);
++      return;
++    }
++    const PROBE_FILE = ".aero-sync-probe";
++    const src =
++      `self.onmessage = async () => {` +
++      ` try {` +
++      ` const root = await navigator.storage.getDirectory();` +
++      ` const fh = await root.getFileHandle(${JSON.stringify(PROBE_FILE)}, { create: true });` +
++      ` const sah = await fh.createSyncAccessHandle();` +
++      ` const size = sah.getSize();` +
++      ` sah.close();` +
++      ` await root.removeEntry(${JSON.stringify(PROBE_FILE)});` +
++      ` self.postMessage({ ok: true, size });` +
++      ` } catch (err) {` +
++      ` self.postMessage({ ok: false, message: String(err && err.message || err) });` +
++      ` }` +
++      `};`;
++    let settled = false;
++    const finish = (ok: boolean) => {
++      if (settled) return;
++      settled = true;
++      resolve(ok);
++    };
++    const timer = setTimeout(() => finish(false), 3000);
++    let worker: Worker;
++    try {
++      const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
++      worker = new Worker(url);
++    } catch {
++      clearTimeout(timer);
++      finish(false);
++      return;
++    }
++    worker.onmessage = (ev: MessageEvent) => {
++      clearTimeout(timer);
++      const data = ev.data as { ok?: unknown } | null;
++      finish(!!data && data.ok === true);
++      worker.terminate();
++    };
++    worker.onerror = () => {
++      clearTimeout(timer);
++      finish(false);
++      worker.terminate();
++    };
++    worker.postMessage("probe");
++  });
++  return cachedWorkerProbe;
++}
++
+ export function pickDefaultBackend(): DiskBackend {
+   // The current OPFS disk backends require `createSyncAccessHandle()` for random I/O.
+   // If sync handles are unavailable, fall back to IndexedDB.

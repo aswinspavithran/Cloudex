@@ -83,13 +83,20 @@ pnpm -C apps/web preview      # http://localhost:4173
 1. **Sign in** — with Firebase configured (below), email/password or Google.
    Without Firebase env vars the app runs in clearly-labelled local mode.
 2. Open **Windows 7** → check the environment panel.
-3. **Disks** — create a blank disk (32 GiB is a sensible Windows 7 size),
-   import a raw image, or export/delete existing disks. These live in your
-   browser's OPFS and are shared with the embedded host's Disk Manager.
-4. **ISO validation** — select your legally obtained Windows 7 SP1 ISO. The
-   Rust→WASM validator (or its TypeScript fallback, if you built frontend-only)
-   checks ISO 9660 structure, the El Torito boot record, `BOOTMGR`,
-   `SOURCES/INSTALL.WIM` and `SOURCES/BOOT.WIM` — locally, never uploaded.
+3. **Install Windows 7 automatically** (wizard at the top) — select your
+   legally obtained Windows 7 SP1 ISO (validated locally: ISO 9660 structure,
+   El Torito boot record, `BOOTMGR`, `SOURCES/INSTALL.WIM`, `SOURCES/BOOT.WIM`),
+   pick a disk size and guest RAM, and start. The wizard creates a **sparse**
+   blank virtual disk (a 32 GiB disk starts at ~0 bytes of real storage),
+   imports the ISO into your browser's OPFS, and boots the machine with both
+   disks mounted (CD-first). The genuine Windows setup runs inside the
+   emulator — nothing is simulated. The session survives refreshes (every
+   guest write lands in a persistent copy-on-write overlay), and the wizard's
+   disk probe reads real guest progress (blank → partitioned → bootable)
+   through that overlay. Expect hours, not minutes, at interpreter speed.
+4. **Disks** — the manual disk manager: create a blank disk, import a raw
+   image, or export/delete existing disks. These live in your browser's OPFS
+   and are shared with the embedded host's Disk Manager.
 5. **Settings** — guest RAM (2 GiB recommended), VRAM, machine runtime, log
    level, boot disk. These become locked overrides on the embedded host.
 6. **Start Windows 7** — opens the isolated emulator page with the real
@@ -101,15 +108,15 @@ pnpm -C apps/web preview      # http://localhost:4173
 
 Windows 7 is not included and cannot be downloaded here. Two honest paths:
 
-- **Install natively, boot in the browser.** Aero's `aero-machine` native
-  runner + its `guest-tools` (unattend files) can install Windows 7 from your
-  ISO into a raw disk image on your computer (a real install from your own
-  media). Import the resulting `.raw` into the launcher's disk manager and
-  boot it in the browser. This mirrors how the Aero authors produced their
-  verified native Windows 7 desktop.
+- **Install in the browser** (recommended, wizard above): a genuine
+  installation from your own ISO onto a disk Cloudex-OS creates — see
+  [docs/WINDOWS7_BROWSER_BOOT_REPORT.md](WINDOWS7_BROWSER_BOOT_REPORT.md)
+  for exactly what is verified and what is not.
 - **Bring an existing disk image** you own (raw/flat images import directly;
   `cloudex-disk` in `crates/cloudex-storage` converts and inspects them
-  offline).
+  offline). Aero's native runner + `guest-tools` can also install Windows 7
+  into a raw image outside the browser, mirroring how the Aero authors
+  produced their verified native desktop.
 
 Both paths require your own Windows 7 license.
 

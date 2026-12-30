@@ -1,0 +1,202 @@
+diff --git a/crates/aero-machine/tests/machine_ide_identify_irq14.rs b/crates/aero-machine/tests/machine_ide_identify_irq14.rs
+index 62a21d8..f4cbff3 100644
+--- a/crates/aero-machine/tests/machine_ide_identify_irq14.rs
++++ b/crates/aero-machine/tests/machine_ide_identify_irq14.rs
+@@ -5,7 +5,9 @@ use aero_devices::pci::{PCI_CFG_ADDR_PORT, PCI_CFG_DATA_PORT};
+ use aero_devices_storage::atapi::AtapiCdrom;
+ use aero_devices_storage::pci_ide::{PRIMARY_PORTS, SECONDARY_PORTS};
+ use aero_machine::{Machine, MachineConfig, RunExit};
+-use aero_platform::interrupts::{PlatformInterruptMode, PlatformInterrupts};
++use aero_platform::interrupts::{
++    InterruptController, PlatformInterruptMode, PlatformInterrupts,
++};
+ use aero_storage::{MemBackend, RawDisk, VirtualDisk as _, SECTOR_SIZE};
+ 
+ fn cfg_addr(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+@@ -409,8 +411,10 @@ fn machine_ide_irq15_is_delivered_via_ioapic_in_apic_mode() {
+ 
+     // Verify that IDENTIFY data is reachable via the data port (0x170).
+     let word0 = m.io_read(SECONDARY_PORTS.cmd_base, 2) as u16;
+-    // Word 0: ATAPI device (0x8580), 12-byte packet size (bit0=0, per ATA/ATAPI-7).
+-    assert_eq!(word0, 0x8580);
++    // Word 0: ATAPI device, interrupt-DRQ form. The device model deliberately
++    // reports 0x85C0 (matching QEMU, which Win7 atapi.sys requires); the old
++    // 0x8580 assertion predates that change. See atapi.rs identify_packet_data.
++    assert_eq!(word0, 0x85C0);
+ 
+     // Run until the interrupt handler writes the flag byte.
+     for _ in 0..10 {
+@@ -743,6 +747,33 @@ fn machine_ide_secondary_atapi_read10_dma_wakes_halted_cpu_via_ioapic_in_apic_mo
+     // Clear the "packet request" IRQ so we only observe the DMA completion interrupt.
+     let _ = m.io_read(SECONDARY_PORTS.cmd_base + 7, 1);
+ 
++    // The TUR and packet-request completions each raised IRQ15 before this
++    // point. The IOAPIC delivers each edge host-side immediately, and the
++    // STATUS reads above only clear the IDE channel line — they cannot
++    // retract an already-delivered interrupt. Drain it (the handler runs and
++    // sets the flag), EOI it so the LAPIC in-service state cannot block the
++    // DMA-completion interrupt, and clear the flag so the assertions below
++    // observe only a *new* interrupt.
++    for _ in 0..10 {
++        let _ = m.run_slice(256);
++        if m.read_physical_u8(u64::from(flag_addr)) == flag_value {
++            break;
++        }
++    }
++    assert_eq!(
++        m.read_physical_u8(u64::from(flag_addr)),
++        flag_value,
++        "the pre-DMA ATAPI interrupts should have run the IRQ15 handler"
++    );
++    m.write_physical(u64::from(flag_addr), &[0]);
++    {
++        let interrupts = m
++            .platform_interrupts()
++            .expect("pc platform should provide interrupts");
++        let mut ints = interrupts.borrow_mut();
++        InterruptController::eoi(&mut *ints, VECTOR);
++    }
++
+     // With bus mastering disabled, the DMA transfer must not complete.
+     for _ in 0..3 {
+         let _ = m.run_slice(256);
+@@ -919,8 +950,10 @@ fn machine_ide_secondary_identify_packet_raises_irq15_and_wakes_halted_cpu() {
+ 
+     // Verify that IDENTIFY data is reachable via the data port (0x170).
+     let word0 = m.io_read(SECONDARY_PORTS.cmd_base, 2) as u16;
+-    // Word 0: ATAPI device (0x8580), 12-byte packet size (bit0=0, per ATA/ATAPI-7).
+-    assert_eq!(word0, 0x8580);
++    // Word 0: ATAPI device, interrupt-DRQ form. The device model deliberately
++    // reports 0x85C0 (matching QEMU, which Win7 atapi.sys requires); the old
++    // 0x8580 assertion predates that change. See atapi.rs identify_packet_data.
++    assert_eq!(word0, 0x85C0);
+ 
+     // Run until the interrupt handler writes the flag byte.
+     for _ in 0..10 {
+@@ -1474,6 +1507,33 @@ fn machine_ide_secondary_atapi_read10_dma_fills_memory_and_wakes_halted_cpu_via_
+     // Clear the "packet request" IRQ so we only observe the DMA completion interrupt.
+     let _ = m.io_read(SECONDARY_PORTS.cmd_base + 7, 1);
+ 
++    // The TUR and packet-request completions each raised IRQ15 before this
++    // point. Each edge is latched into the PIC's IRR host-side at `set_irq`
++    // time, and the STATUS reads above only clear the IDE channel line —
++    // they cannot retract a latched edge. Drain it (the handler runs and
++    // sets the flag), EOI it so the PIC in-service state cannot block the
++    // DMA-completion interrupt, and clear the flag so the assertions below
++    // observe only a *new* interrupt.
++    for _ in 0..10 {
++        let _ = m.run_slice(256);
++        if m.read_physical_u8(u64::from(flag_addr)) == flag_value {
++            break;
++        }
++    }
++    assert_eq!(
++        m.read_physical_u8(u64::from(flag_addr)),
++        flag_value,
++        "the pre-DMA ATAPI interrupts should have run the IRQ15 handler"
++    );
++    m.write_physical(u64::from(flag_addr), &[0]);
++    {
++        let interrupts = m
++            .platform_interrupts()
++            .expect("pc platform should provide interrupts");
++        let mut ints = interrupts.borrow_mut();
++        InterruptController::eoi(&mut *ints, vector);
++    }
++
+     // With bus mastering disabled, the DMA transfer must not complete.
+     for _ in 0..3 {
+         let _ = m.run_slice(256);
+diff --git a/crates/aero-machine/tests/machine_mmio_pci_and_imcr.rs b/crates/aero-machine/tests/machine_mmio_pci_and_imcr.rs
+index bdf7c08..640014f 100644
+--- a/crates/aero-machine/tests/machine_mmio_pci_and_imcr.rs
++++ b/crates/aero-machine/tests/machine_mmio_pci_and_imcr.rs
+@@ -296,8 +296,10 @@ fn imcr_port_switch_to_apic_mode_delivers_ide_irq15_programmed_via_mmio() {
+ 
+     // Verify that IDENTIFY data is reachable via the data port (0x170).
+     let word0 = m.io_read(SECONDARY_PORTS.cmd_base, 2) as u16;
+-    // Word 0: ATAPI device (0x8580), 12-byte packet size (bit0=0, per ATA/ATAPI-7).
+-    assert_eq!(word0, 0x8580);
++    // Word 0: ATAPI device, interrupt-DRQ form. The device model deliberately
++    // reports 0x85C0 (matching QEMU, which Win7 atapi.sys requires); the old
++    // 0x8580 assertion predates that change. See atapi.rs identify_packet_data.
++    assert_eq!(word0, 0x85C0);
+ 
+     for _ in 0..50 {
+         let _ = m.run_slice(10_000);
+diff --git a/crates/aero-pc-platform/tests/aero_snapshot_storage_controllers.rs b/crates/aero-pc-platform/tests/aero_snapshot_storage_controllers.rs
+index 384c91e..31ce435 100644
+--- a/crates/aero-pc-platform/tests/aero_snapshot_storage_controllers.rs
++++ b/crates/aero-pc-platform/tests/aero_snapshot_storage_controllers.rs
+@@ -32,8 +32,15 @@ impl PcPlatformStorageSnapshotHarness {
+     }
+ 
+     fn new_with_config(ram_size: usize, config: PcPlatformConfig) -> Self {
++        let mut platform = PcPlatform::new_with_config(ram_size, config);
++        // Program the legacy PC vector bases up front, as a real BIOS does
++        // during boot, so a later `unmask_pic_irq` is a pure OCW1 mask write.
++        // Unmasking via an ICW re-initialization would clear IRR and drop any
++        // device edge latched before the call — e.g. the IDE IRQ14 that the
++        // snapshot-restore path re-drives via `sync_irq_pin`.
++        platform.interrupts.borrow_mut().pic_mut().set_offsets(0x20, 0x28);
+         Self {
+-            platform: PcPlatform::new_with_config(ram_size, config),
++            platform,
+             meta: SnapshotMeta {
+                 snapshot_id: 1,
+                 parent_snapshot_id: None,
+diff --git a/crates/aero-pc-platform/tests/helpers/mod.rs b/crates/aero-pc-platform/tests/helpers/mod.rs
+index 7a7b66c..8bacf40 100644
+--- a/crates/aero-pc-platform/tests/helpers/mod.rs
++++ b/crates/aero-pc-platform/tests/helpers/mod.rs
+@@ -155,7 +155,22 @@ pub fn mem_read(pc: &mut PcPlatform, paddr: u64, data: &mut [u8]) {
+ 
+ pub fn unmask_pic_irq(pc: &mut PcPlatform, irq: u8) {
+     let mut interrupts = pc.interrupts.borrow_mut();
+-    interrupts.pic_mut().set_offsets(0x20, 0x28);
++    {
++        let pic = interrupts.pic_mut();
++        let (master_base, slave_base) = pic.offsets();
++        if (master_base, slave_base) != (0x20, 0x28) {
++            // Program the legacy PC vector bases, as a BIOS does during boot,
++            // but only when they are not already programmed. Re-running the
++            // ICW sequence on every unmask would clear IRR (ICW1 resets the
++            // 8259A), silently dropping any device edge latched before this
++            // call — e.g. an IDE IRQ14 restored from a snapshot whose line is
++            // already driven high and therefore cannot produce a new rising
++            // edge. Real guests program the PIC during boot and only write
++            // OCW1 masks afterwards. (The power-on bases are (0x08, 0x70) and
++            // all lines start masked.)
++            pic.set_offsets(0x20, 0x28);
++        }
++    }
+     if irq >= 8 {
+         interrupts.pic_mut().set_masked(2, false);
+     }
+diff --git a/crates/aero-pc-platform/tests/storage_controllers_st010.rs b/crates/aero-pc-platform/tests/storage_controllers_st010.rs
+index 101f2b6..86f6d20 100644
+--- a/crates/aero-pc-platform/tests/storage_controllers_st010.rs
++++ b/crates/aero-pc-platform/tests/storage_controllers_st010.rs
+@@ -997,6 +997,11 @@ fn st010_ide_snapshot_roundtrip_preserves_irq14_level() {
+             ..Default::default()
+         },
+     );
++    // Program the legacy PC vector bases up front, as a real BIOS does during
++    // boot, so the later `unmask_pic_irq` is a pure OCW1 mask write. Unmasking
++    // via an ICW re-initialization would clear IRR and drop the IRQ14 edge the
++    // DMA completion latched while the line is still driven high.
++    pc.interrupts.borrow_mut().pic_mut().set_offsets(0x20, 0x28);
+ 
+     let bdf = profile::IDE_PIIX3.bdf;
+     let bar4 = pci_read_bar(&mut pc, bdf, 4);
+@@ -1063,6 +1068,10 @@ fn st010_ide_snapshot_roundtrip_preserves_irq14_level() {
+             ..Default::default()
+         },
+     );
++    // Same up-front PIC programming on the restored platform: the restore path
++    // re-drives the channel IRQ line (sync_irq_pin), which latches IRR before
++    // the unmask below — an ICW re-init there would drop the edge.
++    pc2.interrupts.borrow_mut().pic_mut().set_offsets(0x20, 0x28);
+     pc2.ide
+         .as_ref()
+         .expect("ide enabled")

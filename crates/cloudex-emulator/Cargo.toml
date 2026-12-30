@@ -19,3 +19,18 @@ publish = false
 aero-machine = { path = "../../infrastructure/windows7/aero/crates/aero-machine" }
 
 [dev-dependencies]
+# Upstream test harnesses carried locally (tests/upstream/) so the pinned
+# submodule's known-failing device tests can be reproduced and gated without
+# building Aero's own (workspace-hack-heavy) workspace.
+aero-devices = { path = "../../infrastructure/windows7/aero/crates/devices" }
+aero-devices-storage = { path = "../../infrastructure/windows7/aero/crates/aero-devices-storage" }
+aero-platform = { path = "../../infrastructure/windows7/aero/crates/platform" }
+aero-storage = { path = "../../infrastructure/windows7/aero/crates/aero-storage" }
+aero-pc-platform = { path = "../../infrastructure/windows7/aero/crates/aero-pc-platform" }
+aero-io-snapshot = { path = "../../infrastructure/windows7/aero/crates/aero-io-snapshot" }
+aero-snapshot = { path = "../../infrastructure/windows7/aero/crates/aero-snapshot", features = ["io-snapshot"] }
+aero-interrupts = { path = "../../infrastructure/windows7/aero/crates/aero-interrupts" }
+aero-virtio = { path = "../../infrastructure/windows7/aero/crates/aero-virtio" }
+firmware = { path = "../../infrastructure/windows7/aero/crates/firmware" }
+memory = { path = "../../infrastructure/windows7/aero/crates/memory" }
+pretty_assertions = "1"

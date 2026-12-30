@@ -140,14 +140,21 @@ crates buildable without the submodule.
    the browser worker runtime to a desktop. The browser suite upstream had not
    been run in its final environment at last wiki update; we run it here (see
    EMULATOR_SETUP.md for results) for the machine-to-scanout path.
-3. **7 known-failing device tests upstream** (all in one theme:
-   secondary-channel IDE/ATAPI interrupt behaviour) — recorded in the Aero
-   wiki; fixable, but storage-interrupt timing is exactly the kind of thing a
-   Windows 7 boot will trip on.
+3. ~~**7 known-failing device tests upstream**~~ **FIXED (2026-12-30)** — all
+   seven were test-side defects; the device model is hardware-faithful and
+   unchanged. Root causes, fixes and verification:
+   [infrastructure/windows7/patches/README.md](../infrastructure/windows7/patches/README.md)
+   and [docs/WINDOWS7_BROWSER_BOOT_REPORT.md](WINDOWS7_BROWSER_BOOT_REPORT.md).
 4. **Performance.** Windows 7 needs ~2 GiB of guest RAM and billions of
    instructions before the logon screen. Interpreter-tier WASM execution on a
    laptop is expected to be slow; Aero's tiered JIT exists but is not the
    shipping execution mode yet.
+5. **No Windows media in the development sandbox.** The automatic
+   installation wizard is built and unit-verified, but an actual install
+   requires a legally obtained Windows 7 SP1 ISO supplied by the user
+   (selected locally; never uploaded). Until that happens, browser boot
+   cannot even be attempted — this is now the primary missing input, not
+   code.
 
 ### What Cloudex-OS did verify end-to-end in this milestone
 

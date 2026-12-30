@@ -1,0 +1,80 @@
+diff --git a/apps/web/src/bringup_main.ts b/apps/web/src/bringup_main.ts
+index 468c8a8..c345aa6 100644
+--- a/apps/web/src/bringup_main.ts
++++ b/apps/web/src/bringup_main.ts
+@@ -305,10 +305,56 @@ async function maybeApplyLegacyActiveDiskImageMountHint(
+   return mounts;
+ }
+ 
++// URL-driven boot-disk mount hints (`?hddDisk=` / `?cdDisk=`).
++//
++// Unlike the legacy single-disk `?disk=` hint (which only applies when locked via URL or when the
++// stored mounts are empty), these always apply: an explicit URL pin wins over any previously
++// stored mount selection. They exist so an embedding host (e.g. the Cloudex launcher) can drive a
++// full OS-install flow — blank HDD + install ISO mounted simultaneously — without the user
++// touching the disks panel. Ref resolution matches the legacy hint: disk id, name, or local file
++// name (supports legacy OPFS `images/` adoptions).
++//
++// Best-effort: refs that do not resolve (or resolve to the wrong kind) leave the corresponding
++// mount untouched so a bad link cannot blank out an existing selection.
++async function applyUrlBootDiskMountHints(
++  manager: DiskManager,
++  disks: DiskImageMetadata[],
++  mounts: MountConfig,
++): Promise<MountConfig> {
++  const params = new URLSearchParams(location.search);
++  const hddRef = params.get("hddDisk");
++  const cdRef = params.get("cdDisk");
++  if (!hddRef && !cdRef) return mounts;
++
++  const nextMounts: MountConfig = { ...mounts };
++  if (hddRef) {
++    const resolved = resolveLegacyActiveDiskImageRef(disks, hddRef);
++    if (resolved?.kind === "hdd") {
++      nextMounts.hddId = resolved.id;
++    }
++  }
++  if (cdRef) {
++    const resolved = resolveLegacyActiveDiskImageRef(disks, cdRef);
++    if (resolved?.kind === "cd") {
++      nextMounts.cdId = resolved.id;
++    }
++  }
++
++  const changed = nextMounts.hddId !== mounts.hddId || nextMounts.cdId !== mounts.cdId;
++  if (!changed) return mounts;
++  try {
++    return await manager.setMounts(nextMounts);
++  } catch {
++    // ignore (best-effort; invalid refs should not break the disks panel)
++    return mounts;
++  }
++}
++
+ async function getBootDiskSelection(manager: DiskManager): Promise<BootDiskSelection> {
+   await ensureLegacyOpfsImagesAdopted(manager);
+   const [disks, mounts] = await Promise.all([manager.listDisks(), manager.getMounts()]);
+-  const nextMounts = await maybeApplyLegacyActiveDiskImageMountHint(manager, disks, mounts);
++  let nextMounts = await maybeApplyLegacyActiveDiskImageMountHint(manager, disks, mounts);
++  nextMounts = await applyUrlBootDiskMountHints(manager, disks, nextMounts);
+   const byId = new Map(disks.map((d) => [d.id, d]));
+   return {
+     mounts: nextMounts,
+@@ -320,7 +366,8 @@ async function getBootDiskSelection(manager: DiskManager): Promise<BootDiskSelec
+ async function openBootDisks(manager: DiskManager): Promise<OpenedBootDisks> {
+   await ensureLegacyOpfsImagesAdopted(manager);
+   const [disks, mounts] = await Promise.all([manager.listDisks(), manager.getMounts()]);
+-  const nextMounts = await maybeApplyLegacyActiveDiskImageMountHint(manager, disks, mounts);
++  let nextMounts = await maybeApplyLegacyActiveDiskImageMountHint(manager, disks, mounts);
++  nextMounts = await applyUrlBootDiskMountHints(manager, disks, nextMounts);
+   const byId = new Map(disks.map((d) => [d.id, d]));
+   const client = new RuntimeDiskClient();
+   const opened: OpenedBootDisks = { client, mounts: nextMounts };
+@@ -3197,6 +3244,7 @@ function renderDisksPanel(): HTMLElement {
+     disks = await manager.listDisks();
+     mounts = await manager.getMounts();
+     mounts = await maybeApplyLegacyActiveDiskImageMountHint(manager, disks, mounts);
++    mounts = await applyUrlBootDiskMountHints(manager, disks, mounts);
+ 
+     // Propagate the current DiskManager mount selection to the runtime workers (CPU + IO) via the
+     // coordinator. This is the canonical disk selection flow; `activeDiskImage` is deprecated and

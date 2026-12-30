@@ -39,6 +39,26 @@ if [[ ! -f "$AERO_DIR/Cargo.toml" ]]; then
        (then bash scripts/setup.sh)"
 fi
 
+# Carried Aero patches (infrastructure/windows7/patches/). Product-code patches
+# (e.g. 0002 bringup mount hints) are part of the host build, so apply them
+# here too — not only in scripts/setup.sh. Idempotent: skips already-applied.
+PATCH_DIR="$REPO_ROOT/infrastructure/windows7/patches"
+if compgen -G "$PATCH_DIR/*.patch" > /dev/null; then
+  for patch in "$PATCH_DIR"/*.patch; do
+    name="$(basename "$patch")"
+    if git -C "$AERO_DIR" apply --check "$patch" 2>/dev/null; then
+      git -C "$AERO_DIR" apply "$patch"
+      log "carried patch applied: $name"
+    elif git -C "$AERO_DIR" apply --reverse --check "$patch" 2>/dev/null; then
+      log "carried patch already applied: $name"
+    else
+      die "carried patch $name does not apply to the pinned Aero commit"
+    fi
+  done
+else
+  log "no carried Aero patches"
+fi
+
 command -v node >/dev/null || die "node is required (>=24 <25)."
 node -e 'const v=process.versions.node.split(".")[0]; if (v<24||v>=25){process.exit(1)}' \
   || die "Node >=24 <25 required (found $(node -v))."

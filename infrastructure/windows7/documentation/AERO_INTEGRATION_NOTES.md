@@ -41,11 +41,30 @@ truth for its state — read `wiki/state/repo-state-and-structure.md` first.
   bundle is absent — upstream had not run the browser suite in its final
   environment. **We run it in this repo** (`verify-aero.sh`) — that is
   precisely the layer Cloudex-OS embeds.
-- 7 failing device tests upstream, all in secondary-channel IDE/ATAPI
-  interrupt behaviour (details in `wiki/state/repo-state-and-structure.md`).
+- ~~7 failing device tests upstream~~ **Fixed on our side (2026-12-30)** as
+  carried patch `0001` — all seven were test-side defects (stale IDENTIFY
+  assertions, missing pre-DMA interrupt drain/EOI, and a test helper whose ICW
+  re-init destroyed snapshot-restored IRR edges); the device model is
+  hardware-faithful and **unchanged**. Root causes + verification:
+  [`patches/README.md`](../patches/README.md). The fix is also carried as
+  local test copies in `crates/cloudex-emulator/tests/upstream_tests/`.
 - No guest driver has ever been compiled (Windows-only WDK toolchain).
 - No license file upstream — integration here is a pinned submodule pointer
   only; do not redistribute Aero source or artifacts.
+
+## Carried patches (infrastructure/windows7/patches/)
+
+The submodule is never forked or committed into. Fixes live as patch files
+and are applied to the submodule working tree, in order, by
+`scripts/setup.sh` **and** by `infrastructure/windows7/build/build-emulator.sh`
+(product-code patches affect the build). Application is idempotent — an
+already-applied patch is detected and skipped.
+
+| Patch | Kind | What it does |
+|---|---|---|
+| `0001-fix-known-ide-atapi-interrupt-test-failures.patch` | test-only | Makes the 7 known-failing IDE/ATAPI interrupt tests green at the pinned commit (see above). Does not affect builds. |
+| `0002-bringup-url-boot-disk-mount-hints.patch` | product code | Adds `?hddDisk=` / `?cdDisk=` mount hints to the bring-up host so an embedding page can pin both the HDD and the install ISO simultaneously (the legacy `?disk=` hint selects only one slot). Used by the Cloudex automatic-installation wizard. |
+| `0003-opfs-backend-worker-aware-capability-probe.patch` | product code | Makes OPFS backend auto-selection probe `createSyncAccessHandle` in a worker (the main-thread prototype check is stale on Chromium 143+ and silently disabled the OPFS backend — and with it the machine runtime's local-disk boot and legacy `images/` adoption). |
 
 ## How the pieces map onto Cloudex-OS
 
@@ -58,6 +77,8 @@ vmRuntime = "machine"       →  ?vm=       (canonical full-system runtime)
 enableWebGPU                →  ?webgpu=
 logLevel                    →  ?log=
 diskName (OPFS images/…)    →  ?disk=    (initial mount hint for DiskManager)
+install HDD (win7.img)      →  ?hddDisk=  (patch 0002; blank disk + COW overlay)
+install ISO (validated)     →  ?cdDisk=   (patch 0002; IDE secondary master, El Torito)
 ```
 
 The mapping lives in one place — `apps/web/src/windows7/settings.ts`

@@ -25,6 +25,7 @@ import {
 import { type IsoValidationReport, validateWindows7Iso } from "./iso/iso";
 import { EmulatorSettings } from "./EmulatorSettings";
 import { EmulatorStatus } from "./EmulatorStatus";
+import { InstallWizard } from "./InstallWizard";
 import { type Windows7Settings, loadSettings, saveSettings } from "./settings";
 
 const DISK_SIZE_PRESETS_MIB = [2048, 4096, 8192, 16384, 32768, 65536];
@@ -204,6 +205,8 @@ export function Windows7Launcher(): JSX.Element {
       ) : null}
 
       <div className="launcher-grid">
+        <InstallWizard settings={settings} emulatorAvailable={emulatorAvailable} />
+
         <EmulatorSettings settings={settings} onChange={patchSettings} disks={disks} />
 
         <section className="panel" aria-label="Virtual disks">
@@ -299,7 +302,7 @@ export function Windows7Launcher(): JSX.Element {
               <input
                 ref={importInputRef}
                 type="file"
-                accept=".raw,.img,.vhd,.qcow2"
+                accept=".img,.vhd,.qcow2"
                 hidden
                 onChange={(e) => void onImportDisk(e.target.files?.[0])}
               />
@@ -379,7 +382,7 @@ export function Windows7Launcher(): JSX.Element {
               </ul>
               <p className="muted small">
                 {isoReport.isWindows7Media
-                  ? "Keep this ISO. Installing Windows 7 onto a virtual disk currently happens through the emulator host's native bring-up tooling — see docs/EMULATOR_SETUP.md for the honest, current path."
+                  ? "This media passed validation. Use the automatic installation wizard at the top of this page to install it onto a new virtual disk — or mount it yourself in the emulator host."
                   : "This file does not carry the Windows 7 boot manager and installer payload (BOOTMGR, SOURCES/BOOT.WIM, SOURCES/INSTALL.WIM). The emulator cannot install from it."}
               </p>
             </div>

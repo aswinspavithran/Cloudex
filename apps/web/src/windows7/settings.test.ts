@@ -3,6 +3,7 @@ import {
   DEFAULT_SETTINGS,
   buildHostQuery,
   hostUrl,
+  installHostUrl,
   loadSettings,
   sanitizeSettings,
 } from "./settings";
@@ -68,5 +69,26 @@ describe("settings", () => {
     expect(loadSettings()).toEqual(settings);
     localStorage.removeItem("cloudex.win7.settings.v1");
     expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
+  });
+
+  it("installHostUrl mounts both disks and locks the machine runtime", () => {
+    const url = installHostUrl(DEFAULT_SETTINGS, {
+      hddName: "win7.img",
+      cdName: "Win7.iso",
+    });
+    expect(url.startsWith("/win7/bringup.html?")).toBe(true);
+    const params = new URLSearchParams(url.slice(url.indexOf("?") + 1));
+    expect(params.get("vm")).toBe("machine");
+    expect(params.get("mem")).toBe("2048");
+    expect(params.get("hddDisk")).toBe("win7.img");
+    expect(params.get("cdDisk")).toBe("Win7.iso");
+    expect(params.get("disk")).toBeNull(); // legacy hint unused in install mode
+  });
+
+  it("installHostUrl boots HDD-only when no CD is given", () => {
+    const url = installHostUrl(DEFAULT_SETTINGS, { hddName: "win7.img" });
+    const params = new URLSearchParams(url.slice(url.indexOf("?") + 1));
+    expect(params.get("hddDisk")).toBe("win7.img");
+    expect(params.get("cdDisk")).toBeNull();
   });
 });

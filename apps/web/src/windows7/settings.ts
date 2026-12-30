@@ -100,3 +100,31 @@ export function buildHostQuery(settings: Windows7Settings): string {
 export function hostUrl(settings: Windows7Settings): string {
   return `/win7/bringup.html?${buildHostQuery(settings)}`;
 }
+
+/**
+ * URL of the embedded host page for the automatic Windows 7 installation
+ * flow.
+ *
+ * Locks the machine runtime (the install storage topology — HDD + IDE
+ * install media — only exists there) and mounts disks explicitly via the
+ * host's `?hddDisk=` / `?cdDisk=` hints (patch 0002):
+ *
+ *  - With both `hddName` and `cdName`, the host boots CD-first (El Torito).
+ *    Windows setup's internal reboots are handled by the host's coordinator,
+ *    which auto-switches CD → HDD on the first guest reset.
+ *  - With only `hddName`, the machine boots the installed Windows disk.
+ */
+export function installHostUrl(
+  settings: Windows7Settings,
+  disks: { hddName?: string | null; cdName?: string | null },
+): string {
+  const params = new URLSearchParams();
+  params.set("vm", "machine");
+  params.set("mem", String(settings.ramMib));
+  params.set("vram", String(settings.vramMib));
+  params.set("webgpu", settings.enableWebGPU ? "1" : "0");
+  params.set("log", settings.logLevel);
+  if (disks.hddName) params.set("hddDisk", disks.hddName);
+  if (disks.cdName) params.set("cdDisk", disks.cdName);
+  return `/win7/bringup.html?${params.toString()}`;
+}

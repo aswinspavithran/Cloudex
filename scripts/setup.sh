@@ -18,6 +18,29 @@ else
   echo "==> Aero submodule present"
 fi
 
+# 1b. Carry upstream Aero patches (see infrastructure/windows7/patches/).
+#     The submodule is a pinned pointer; fixes live here as patch files and
+#     are (re-)applied on every setup so the working tree carries them.
+AERO_DIR="infrastructure/windows7/aero"
+PATCH_DIR="infrastructure/windows7/patches"
+if compgen -G "$PATCH_DIR/*.patch" > /dev/null; then
+  echo "==> Applying carried Aero patches"
+  for patch in "$PATCH_DIR"/*.patch; do
+    name="$(basename "$patch")"
+    if git -C "$AERO_DIR" apply --check "$REPO_ROOT/$patch" 2>/dev/null; then
+      git -C "$AERO_DIR" apply "$REPO_ROOT/$patch"
+      echo "    applied: $name"
+    elif git -C "$AERO_DIR" apply --reverse --check "$REPO_ROOT/$patch" 2>/dev/null; then
+      echo "    already applied: $name"
+    else
+      echo "ERROR: patch $name does not apply to the pinned Aero commit." >&2
+      exit 1
+    fi
+  done
+else
+  echo "==> No carried Aero patches"
+fi
+
 # 2. Node >= 24 < 25 and pnpm 11.5.
 node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
 if [ "$node_major" -lt 24 ] || [ "$node_major" -ge 25 ]; then
