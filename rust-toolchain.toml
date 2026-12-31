@@ -1,0 +1,24 @@
+# Cloudex-OS Rust toolchain pin.
+#
+# This file is the single source of truth for the Rust version used by the
+# Cloudex crates (cloudex-storage, cloudex-browser-bridge, cloudex-emulator)
+# and by the WASM builds driven from this repository root.
+#
+# It exists for the same reason the Aero submodule carries its own pin: a
+# rustup-managed cargo invoked under this directory resolves to THIS toolchain
+# (and auto-installs it, including the listed targets, when missing) instead
+# of whatever default toolchain the machine happens to have. Without it, CI
+# images with a default toolchain that lacks wasm32-unknown-unknown (e.g.
+# Vercel's Rust 1.100.1) fail the browser-bridge WASM build with
+# "wasm32-unknown-unknown target not found in sysroot".
+#
+# infrastructure/windows7/build/build-emulator.sh parses `channel` from this
+# file — keep the format stable.
+#
+# The Aero submodule pins its own toolchain (currently the same version) in
+# infrastructure/windows7/aero/rust-toolchain.toml; the deeper file wins for
+# builds inside the submodule.
+[toolchain]
+channel = "1.92.0"
+profile = "minimal"
+targets = ["wasm32-unknown-unknown"]

@@ -102,21 +102,59 @@ if ! command -v pnpm >/dev/null 2>&1 || [[ "$(pnpm --version)" != 11.* ]]; then
 fi
 
 ensure_rust() {
-  if ! command -v cargo >/dev/null 2>&1; then
-    log "installing Rust (rustup, minimal profile)"
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-      | sh -s -- -y --profile minimal --default-toolchain 1.92.0 \
-          --target wasm32-unknown-unknown
-    export PATH="$HOME/.cargo/bin:$PATH"
-    command -v cargo >/dev/null || die "cargo still missing after rustup install"
+  # The pinned toolchain (rust-toolchain.toml at the repo root — the single
+  # source of truth for our crates). The wasm32 target is required by the
+  # ISO-validator WASM build and by the Aero core build.
+  local pin
+  pin="$(sed -n 's/^channel *= *"\(.*\)".*/\1/p' "$REPO_ROOT/rust-toolchain.toml" 2>/dev/null | head -1)"
+  [[ -n "$pin" ]] || pin="1.92.0"
+
+  if command -v rustup >/dev/null 2>&1; then
+    # Rustup-managed environment (Vercel's build image, dev machines): make
+    # sure the pinned toolchain + wasm32 target exist. Idempotent — a no-op
+    # when already installed, so nothing is downloaded repeatedly.
+    rustup toolchain install "$pin" --profile minimal --target wasm32-unknown-unknown >/dev/null 2>&1 || true
+    if ! rustup target list --installed --toolchain "$pin" 2>/dev/null | grep -q '^wasm32-unknown-unknown$'; then
+      # Retry loudly — without this target every WASM build below fails with
+      # "target not found in sysroot".
+      rustup target add wasm32-unknown-unknown --toolchain "$pin" \
+        || die "could not install the wasm32-unknown-unknown target for Rust $pin"
+    fi
+    log "Rust toolchain: $pin (rustup-managed, wasm32-unknown-unknown present)"
+    return
   fi
-  # The Aero repo pins the toolchain via rust-toolchain.toml; make sure the
-  # pinned toolchain + wasm32 target exist (idempotent, no-op when present).
-  rustup toolchain install 1.92.0 --profile minimal --target wasm32-unknown-unknown >/dev/null 2>&1 || true
+
+  if command -v cargo >/dev/null 2>&1; then
+    # No rustup — a system cargo/rustc. It must already provide the wasm32
+    # target (we cannot safely mix a rust-std built for a different rustc
+    # version into its sysroot), otherwise we install an isolated,
+    # rustup-managed toolchain in $HOME and prefer it.
+    local sysroot
+    sysroot="$(rustc --print sysroot 2>/dev/null || true)"
+    if [[ -n "$sysroot" && -d "$sysroot/lib/rustlib/wasm32-unknown-unknown" ]]; then
+      log "using system Rust $(rustc --version 2>/dev/null | awk '{print $2}') (wasm32 target present; repo pin is $pin)"
+      return
+    fi
+    log "system Rust lacks wasm32-unknown-unknown — installing rustup with $pin"
+  else
+    log "installing Rust (rustup, minimal profile, $pin)"
+  fi
+
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain "$pin" \
+        --target wasm32-unknown-unknown
+  export PATH="$HOME/.cargo/bin:$PATH"
+  command -v cargo >/dev/null || die "cargo still missing after rustup install"
+  command -v rustup >/dev/null || die "rustup still missing after install"
+  rustup target list --installed --toolchain "$pin" | grep -q '^wasm32-unknown-unknown$' \
+    || die "wasm32-unknown-unknown missing after rustup install"
 }
 
+# Both the Aero WASM core (unless skipped) and the ISO-validator WASM need
+# Rust + the wasm32 target, so prepare it for either path.
+ensure_rust
+
 if [[ "${CLOUDEX_SKIP_AERO:-0}" != "1" ]]; then
-  ensure_rust
 
   # -------------------------------------------------------------------------
   # 1. Aero dependencies + emulator WASM core
@@ -149,6 +187,16 @@ if [[ "${CLOUDEX_SKIP_AERO:-0}" != "1" ]]; then
       cp -r "$AERO_DIR/dist/$extra" "$WEB_DIR/public/win7/$extra"
     fi
   done
+
+  # The machine core WASM must actually exist — a build that silently produced
+  # only the JS loader stub would ship a dead emulator. Fail loudly instead.
+  shopt -s nullglob
+  core_wasm=("$WEB_DIR/public/win7/assets"/aero_wasm_bg*.wasm)
+  shopt -u nullglob
+  if [[ ${#core_wasm[@]} -eq 0 ]]; then
+    die "the Aero machine core WASM (aero_wasm_bg*.wasm) is missing from the build output — the WASM build did not run or produced no artifact"
+  fi
+  log "machine core WASM: $(basename "${core_wasm[0]}") ($(du -h "${core_wasm[0]}" | cut -f1))"
 else
   log "skipping the Aero emulator build (CLOUDEX_SKIP_AERO=1)"
 fi

@@ -199,6 +199,7 @@ limits, build locally (`pnpm build`) and deploy the output with
 | Symptom | Fix |
 |---|---|
 | Vercel: `BUILD_UTILS_SPAWN_127 … build-emulator.sh: No such file or directory` | the Vercel project's **Root Directory is set to a subdirectory** (typically `apps/web`, pre-filled by the Vite preset) — set it to the repo root / leave it empty and use Framework Preset **Other** (see § 6) |
+| `wasm32-unknown-unknown target not found in sysroot` (wasm-pack, e.g. on CI images with a system Rust) | fixed by the repo-root `rust-toolchain.toml` (pins Rust 1.92.0 **with** the wasm32 target for every build under this repo). If you build with a non-rustup system Rust that lacks the target, the build script installs its own rustup-managed toolchain; do not copy a rust-std built for a different rustc version into a sysroot |
 | `Start Windows 7` disabled, "emulator not built" | run `pnpm build` (needs Rust; see § 0) |
 | Emulator page: "NOT isolated" warning | the `/emulator.html` and `/win7/**` COOP/COEP headers are missing — check `vercel.json` was deployed, or use `pnpm -C apps/web preview` locally |
 | `wasm-pack not found` | `cargo install wasm-pack`, or run the full `pnpm build` (uses Aero's devDependency copy) |

@@ -39,4 +39,9 @@ mkdir -p "$OUT_DIR"
   --out-name cloudex_iso_validator \
   "$CRATE"
 
-log "validator written to $OUT_DIR"
+# wasm-pack must have produced the actual WASM module — fail loudly rather
+# than shipping a JS-only fallback silently.
+[[ -f "$OUT_DIR/cloudex_iso_validator_bg.wasm" ]] \
+  || die "wasm-pack did not produce cloudex_iso_validator_bg.wasm"
+
+log "validator written to $OUT_DIR ($(du -h "$OUT_DIR/cloudex_iso_validator_bg.wasm" | cut -f1))"
