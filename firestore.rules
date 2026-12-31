@@ -1,0 +1,64 @@
+rules_version = '2';
+
+// Cloudex-OS Firestore security rules — strict per-account isolation.
+//
+// Default: deny everything. Only what a signed-in user genuinely needs to
+// read/write from the browser is allowed:
+//   - users/{uid}                     the account's own profile doc
+//   - users/{uid}/connections/**      provider connection status (READ only —
+//                                     written by the Cloudex backend with the
+//                                     Admin SDK, which bypasses rules)
+// Everything else — vault metadata, private tokens, linking codes, the
+// Google Drive folder map — is backend-only; rules deny all client access.
+//
+// Publish (project owner, once):
+//   npm i -g firebase-tools
+//   firebase login
+//   firebase use cloudex-os
+//   firebase deploy --only firestore:rules
+//
+// NOTE: the rules file only takes effect after the Firestore database is
+// created in the Firebase console (production mode) and these rules are
+// deployed. Until then, provider-metadata features degrade honestly in the
+// app; authentication and all local storage keep working.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // The account's own profile: read + write, own doc only, known fields.
+    match /users/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow create: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(
+             ['email','displayName','photoURL','createdAtMs','lastLoginAtMs','defaultOs']);
+      allow update: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['email','displayName','photoURL','lastLoginAtMs','defaultOs']);
+      allow delete: if false; // profiles are never client-deleted
+
+      // Everything below the profile: read-only for the owner (connection
+      // status is surfaced in the UI); all client writes denied — vault
+      // metadata, private tokens and provider state are backend-managed.
+      match /{sub=**} {
+        allow read: if request.auth != null && request.auth.uid == uid;
+        allow write: if false;
+      }
+    }
+
+    // Telegram one-time linking codes: backend only. Codes are the
+    // authorization; nobody but the webhook may read or redeem them.
+    match /telegramLinks/{code} {
+      allow read, write: if false;
+    }
+
+    // Google OAuth round-trip state: backend only.
+    match /gdriveStates/{state} {
+      allow read, write: if false;
+    }
+
+    // Deny everything else (explicit; safe by default regardless).
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

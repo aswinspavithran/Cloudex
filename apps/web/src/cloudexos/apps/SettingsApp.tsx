@@ -26,12 +26,14 @@ export function SettingsApp({
   wallpaper,
   onTheme,
   onWallpaper,
+  onOpenStorage,
 }: {
   uid: string;
   theme: ThemeName;
   wallpaper: string;
   onTheme: (theme: ThemeName) => void;
   onWallpaper: (wallpaper: string) => void;
+  onOpenStorage: () => void;
 }): JSX.Element {
   const { configured, user } = useAuth();
   const [defaultOs, setDefaultOs] = useState<DefaultOsPref>("boot-center");
@@ -85,6 +87,16 @@ export function SettingsApp({
             ))}
           </div>
         </div>
+      </section>
+
+      <section className="settings-section">
+        <h3>Storage</h3>
+        <p className="muted small">
+          Local storage, Telegram Vault, Google Drive, backups and transfer history.
+        </p>
+        <button className="btn btn-sm" type="button" onClick={onOpenStorage}>
+          Open Storage Manager
+        </button>
       </section>
 
       <section className="settings-section">

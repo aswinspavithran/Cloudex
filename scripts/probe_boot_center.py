@@ -23,13 +23,13 @@ Run with the preview server on :4173 (pnpm -C apps/web preview).
 """
 
 import json
+import re
 import sys
 import time
 
 from playwright.sync_api import sync_playwright
 
 BASE = "http://localhost:4173"
-UID = "local"
 failures: list[str] = []
 
 
@@ -40,15 +40,32 @@ def check(name: str, ok: bool, detail: str = "") -> None:
         failures.append(name)
 
 
+def signup(page, email: str, password: str) -> None:
+    page.goto(f"{BASE}/login", wait_until="load")
+    page.get_by_role("button", name="Need an account?").click()
+    page.locator("input[type=email]").fill(email)
+    page.locator("input[type=password]").fill(password)
+    page.get_by_role("button", name="Create account").click()
+    page.wait_for_url("**/boot-center", timeout=20_000)
+
+
 with sync_playwright() as p:
     browser = p.chromium.launch()
     ctx = browser.new_context()
     page = ctx.new_page()
 
     # ------------------------------------------------------------------
+    # 0. Real account on the real Firebase project (email/password).
+    # ------------------------------------------------------------------
+    stamp = int(time.time())
+    email = f"cloudex-probe-bc-{stamp}@example.com"
+    signup(page, email, "cloudex-probe-Passw0rd!")
+    check("real email sign-up reaches the Boot Center", "/boot-center" in page.url)
+
+    # ------------------------------------------------------------------
     # B. Boot Center — fresh visit (no install record yet)
     # ------------------------------------------------------------------
-    page.goto(f"{BASE}/boot-center", wait_until="networkidle")
+    page.goto(f"{BASE}/boot-center", wait_until="load")
     check("Boot Center heading", page.locator("h1").inner_text() == "Welcome to Cloudex")
     subtitle = page.locator(".boot-subtitle").inner_text()
     check(
@@ -65,8 +82,19 @@ with sync_playwright() as p:
     # ------------------------------------------------------------------
     # D. Windows 7 setup screen (spec §4)
     # ------------------------------------------------------------------
-    page.goto(f"{BASE}/win7-setup", wait_until="networkidle")
+    page.goto(f"{BASE}/win7-setup", wait_until="load")
     check("setup heading", page.locator("h1").inner_text() == "Install Windows 7")
+    # The setup marker reveals the REAL account uid the app is using — it is
+    # written when the setup page mounts, so wait for it to appear.
+    UID = page.wait_for_function(
+        """() => {
+            const keys = Object.keys(localStorage).filter(k => k.startsWith('cloudex.win7.setup.') && k !== 'cloudex.win7.setup.local.v1');
+            return keys.length ? keys[0].split('.')[3] : null;
+        }""",
+        timeout=15_000,
+    ).json_value()
+    UID = (UID or "local")
+    check("account uid discovered from the app state", UID != "local" and len(UID) > 8, UID[:12] + "…")
     desc = page.locator(".win7-setup-head .muted").inner_text()
     check(
         "setup description",
@@ -87,8 +115,9 @@ with sync_playwright() as p:
     # ------------------------------------------------------------------
     # A. Cloudex OS — write a real file via Notepad, refresh, read it back
     # ------------------------------------------------------------------
-    page.goto(f"{BASE}/os", wait_until="networkidle")
-    page.wait_for_selector(".desktop-shell", timeout=10_000)
+    page.goto(f"{BASE}/os", wait_until="load")
+    # Wait for the real desktop (the loading gate also uses .desktop-shell).
+    page.wait_for_selector(".taskbar", timeout=15_000)
     check("desktop renders with taskbar", page.locator(".taskbar").count() == 1)
     check("start menu opens", True if page.locator(".taskbar-start").click() is None else False)
     check("start menu has Switch operating system", "Switch operating system" in page.locator(".start-menu").inner_text())
@@ -104,14 +133,14 @@ with sync_playwright() as p:
     check("Notepad shows the shared path", "Documents/notes.txt" in notepad_file, notepad_file)
 
     # Full refresh — session + file must come back (Test A).
-    page.reload(wait_until="networkidle")
+    page.reload(wait_until="load")
     page.wait_for_selector(".notepad-area", timeout=10_000)
     restored = page.locator(".notepad-area").input_value()
     check("file persists across refresh (Test A)", restored == note, restored[:60])
 
     # The File Manager sees the same file (same Cloudex Shared store).
     # A newly opened window must land on top of the restored Notepad window.
-    page.locator(".desktop-icon", has_text="Cloudex Shared").dblclick()
+    page.locator(".desktop-icon", has_text="Files").dblclick()
     page.wait_for_selector(".fileman-list", timeout=10_000)
     page.locator(".fileman-open", has_text="Documents").click()
     page.wait_for_timeout(400)
@@ -122,7 +151,7 @@ with sync_playwright() as p:
     # C. Returning user — completed install record, no ISO re-request
     # ------------------------------------------------------------------
     record = {
-        "diskFileName": "win7-local.img",
+        "diskFileName": f"win7-{UID}.img",
         "diskName": "win7-local",
         "sizeMib": 32768,
         "isoFileName": "win7iso-local.iso",
@@ -139,18 +168,24 @@ with sync_playwright() as p:
     # Seed a real blank disk file so the Boot Center's honest disk probe finds
     # it (an install record without a disk is legitimately an error state).
     page.evaluate(
-        """async () => {
+        """(name) => (async () => {
             const root = await navigator.storage.getDirectory();
             const images = await root.getDirectoryHandle('images', { create: true });
-            const fh = await images.getFileHandle('win7-local.img', { create: true });
+            const fh = await images.getFileHandle(name, { create: true });
             const w = await fh.createWritable();
             await w.write({ type: 'write', position: 2 * 1024 * 1024 - 1, data: new Uint8Array([0]) });
             await w.close();
-        }"""
+        })()""",
+        f"win7-{UID}.img",
     )
     page.evaluate("([k, v]) => localStorage.setItem(k, JSON.stringify(v))",
                   [f"cloudex.os.lastUsed.{UID}.v1", {"os": "windows7", "atMs": int(time.time() * 1000)}])
-    page.goto(f"{BASE}/boot-center", wait_until="networkidle")
+    page.goto(f"{BASE}/boot-center", wait_until="load")
+    # The card settles after the auth-uid refresh — wait for the final status.
+    page.wait_for_function(
+        """() => document.querySelector('.os-card-win7 .os-card-status')?.textContent === 'Ready to launch'""",
+        timeout=15_000,
+    )
     win7_status = page.locator(".os-card-win7 .os-card-status").inner_text()
     check("returning user sees Ready to launch (Test C)", win7_status == "Ready to launch", win7_status)
     check(
@@ -177,8 +212,8 @@ with sync_playwright() as p:
     )
     page.wait_for_selector(".emulator-frame", timeout=30_000)
     src = page.locator(".emulator-frame").get_attribute("src") or ""
-    check("host URL pins the installed HDD", "hddDisk=win7-local.img" in src, src[:160])
-    check("host URL attaches the shared disk", "sharedDisk=cloudex-shared-local.img" in src, src[:160])
+    check("host URL pins the installed HDD", f"hddDisk=win7-{UID}.img" in src, src[:160])
+    check("host URL attaches the shared disk", f"sharedDisk=cloudex-shared-{UID}.img" in src, src[:160])
     check("host URL requests machine autostart", "autoStart=1" in src)
 
     # ------------------------------------------------------------------
@@ -191,13 +226,13 @@ with sync_playwright() as p:
     # IDE primary master attach works through the wasm Machine. The blank
     # HDD cannot boot an OS — this proves attachment, not Windows.
     page.goto(
-        f"{BASE}/win7/bringup.html?vm=machine&mem=256&vram=16&hddDisk=win7-local.img"
-        f"&sharedDisk=cloudex-shared-local.img&autoStart=1",
+        f"{BASE}/win7/bringup.html?vm=machine&mem=256&vram=16&hddDisk=win7-{UID}.img"
+        f"&sharedDisk=cloudex-shared-{UID}.img&autoStart=1",
         wait_until="load",
     )
     page.wait_for_timeout(20000)  # config init + worker spawn + disk attach
     body = page.evaluate("() => document.body.textContent || ''")
-    check("host adopted the shared image as a disk", "cloudex-shared-local.img" in body)
+    check("host adopted the shared image as a disk", f"cloudex-shared-{UID}.img" in body)
     check(
         "machine started without a shared-disk attach error",
         "failed to attach shared disk" not in body,
