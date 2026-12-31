@@ -27,6 +27,7 @@ import { saveLastUsedOs } from "./prefs";
 import { FileManagerApp } from "./apps/FileManagerApp";
 import { NotepadApp } from "./apps/NotepadApp";
 import { SettingsApp } from "./apps/SettingsApp";
+import { StorageManagerApp } from "./apps/StorageManagerApp";
 import { BrowserApp } from "./apps/BrowserApp";
 
 interface WinState extends DesktopWindowLayout {
@@ -35,13 +36,14 @@ interface WinState extends DesktopWindowLayout {
 }
 
 const APP_META: Record<DesktopAppId, { title: string; icon: string }> = {
-  files: { title: "Files — Cloudex Shared", icon: "📁" },
+  files: { title: "Files — all storage", icon: "📁" },
   notepad: { title: "Notepad", icon: "📝" },
   settings: { title: "Settings", icon: "⚙" },
   browser: { title: "Browser", icon: "🌐" },
+  storage: { title: "Storage Manager", icon: "🗄" },
 };
 
-const APP_ORDER: DesktopAppId[] = ["files", "notepad", "browser", "settings"];
+const APP_ORDER: DesktopAppId[] = ["files", "notepad", "browser", "storage", "settings"];
 
 function clamp(n: number, min: number, max: number): number {
   return Math.min(Math.max(n, min), max);
@@ -83,8 +85,20 @@ export function CloudexDesktop(): JSX.Element {
     applyTheme(session.theme);
     // ?app=settings etc. opens that app on arrival (from the Boot Center).
     const appParam = params.get("app");
-    if (appParam === "settings" || appParam === "files" || appParam === "notepad" || appParam === "browser") {
+    if (
+      appParam === "settings" ||
+      appParam === "files" ||
+      appParam === "notepad" ||
+      appParam === "browser" ||
+      appParam === "storage"
+    ) {
       openApp(appParam);
+    }
+    // The Google OAuth callback lands on /os?gdrive=connected|error|expired —
+    // open the Storage Manager so the user sees the real result.
+    const gdriveResult = params.get("gdrive");
+    if (gdriveResult) {
+      openApp("storage");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [uid]);
@@ -207,7 +221,7 @@ export function CloudexDesktop(): JSX.Element {
           >
             <span className="desktop-icon-art" aria-hidden="true">{APP_META[app].icon}</span>
             <span className="desktop-icon-label">
-              {app === "files" ? "Cloudex Shared" : APP_META[app].title.split(" — ")[0]}
+              {app === "files" ? "Files" : APP_META[app].title.split(" — ")[0]}
             </span>
           </button>
         ))}
@@ -228,6 +242,8 @@ export function CloudexDesktop(): JSX.Element {
             <FileManagerApp uid={uid} onOpenText={(p) => { setNotepadPath(p); openApp("notepad"); }} />
           ) : w.app === "notepad" ? (
             <NotepadApp uid={uid} path={notepadPath} onPathChange={setNotepadPath} />
+          ) : w.app === "storage" ? (
+            <StorageManagerApp uid={uid} />
           ) : w.app === "settings" ? (
             <SettingsApp
               uid={uid}
@@ -238,6 +254,7 @@ export function CloudexDesktop(): JSX.Element {
                 applyTheme(t);
               }}
               onWallpaper={setWallpaper}
+              onOpenStorage={() => openApp("storage")}
             />
           ) : (
             <BrowserApp />
@@ -251,7 +268,7 @@ export function CloudexDesktop(): JSX.Element {
             {APP_ORDER.map((app) => (
               <button key={app} type="button" role="menuitem" onClick={() => openApp(app)}>
                 <span aria-hidden="true">{APP_META[app].icon}</span>
-                {app === "files" ? "Cloudex Shared" : APP_META[app].title.split(" — ")[0]}
+                {app === "files" ? "Files" : APP_META[app].title.split(" — ")[0]}
               </button>
             ))}
           </div>

@@ -27,15 +27,16 @@ with sync_playwright() as p:
     browser = p.chromium.launch()
     page = browser.new_page()
 
-    # 1. SPA shell renders.
+    # 1. SPA shell renders (now against the real cloudex-os Firebase project).
     page.goto(f"{BASE}/", wait_until="networkidle")
     check("SPA shell renders", page.title() == "Cloudex-OS", f"title={page.title()!r}")
-    local_mode = page.locator(".mode-chip").count() > 0
-    check("local-mode chip visible without Firebase config", local_mode)
+    signed_out_cta = page.locator("a", has_text="Sign in to get started").count() > 0
+    check("sign-in CTA renders for signed-out visitors", signed_out_cta)
 
-    # 2. Windows 7 section (launcher) renders in local mode.
+    # 2. Windows 7 section redirects to sign-in when signed out (auth gate).
     page.goto(f"{BASE}/windows7", wait_until="networkidle")
-    check("Windows 7 launcher renders", page.locator(".launcher-header h1").inner_text() == "Windows 7")
+    on_login = page.locator(".auth-panel").count() > 0
+    check("Windows 7 section requires sign-in (redirects to /login)", on_login)
 
     # 3. Emulator page with embedded host.
     page.goto(f"{BASE}/emulator.html", wait_until="load")

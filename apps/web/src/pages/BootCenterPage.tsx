@@ -40,6 +40,7 @@ import {
   type OsId,
 } from "../cloudexos/prefs";
 import { applyTheme, loadSession } from "../cloudexos/session";
+import { mirrorDefaultOs, readUserProfile, upsertUserProfile } from "../lib/firestore";
 
 export type Win7CardStatus =
   | "not-installed"
@@ -100,9 +101,25 @@ export function BootCenterPage(): JSX.Element {
   // Theme: the Boot Center follows the account's saved desktop theme.
   useEffect(() => {
     applyTheme(loadSession(uid).theme);
-  }, [uid]);
+  }, [uid, user]);
 
   const refresh = useCallback(async () => {
+    // Account profile (best-effort: works even before Firestore is created —
+    // the error is swallowed, auth and local storage never depend on it).
+    if (user) {
+      void upsertUserProfile(uid, {
+        email: user.email,
+        displayName: user.displayName,
+        photoURL: user.photoURL,
+        lastLoginAtMs: Date.now(),
+      }).catch(() => undefined);
+      const profile = await readUserProfile(uid).catch(() => null);
+      if (profile?.defaultOs === "cloudex-os" || profile?.defaultOs === "windows7" || profile?.defaultOs === "boot-center") {
+        if (loadDefaultOs(uid) !== profile.defaultOs) {
+          saveDefaultOs(uid, profile.defaultOs);
+        }
+      }
+    }
     const rec = loadInstallRecord(uid);
     setRecord(rec);
     setDefaultOs(loadDefaultOs(uid));
@@ -392,6 +409,7 @@ export function BootCenterPage(): JSX.Element {
               const pref = e.target.value as DefaultOsPref;
               setDefaultOs(pref);
               saveDefaultOs(uid, pref);
+              void mirrorDefaultOs(uid, pref);
             }}
           >
             <option value="boot-center">Always show this Boot Center</option>

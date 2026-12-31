@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Cloudex-OS — a browser-based Windows 7 environment powered by genuine hardware emulation (Aero).",
+  "description": "Cloudex-OS \u2014 a browser-based Windows 7 environment powered by genuine hardware emulation (Aero).",
   "packageManager": "pnpm@11.5.0",
   "engines": {
     "node": ">=24.0.0 <25"
@@ -20,6 +20,14 @@
     "test:crates": "cd crates && cargo test --workspace",
     "test:crates:emulator": "cd crates/cloudex-emulator && cargo test",
     "test:web": "pnpm -C apps/web test",
-    "typecheck": "pnpm -C apps/web typecheck"
+    "typecheck": "pnpm -C apps/web typecheck && pnpm typecheck:api",
+    "typecheck:api": "tsc -p api/tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "firebase-admin": "^12.7.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3",
+    "@types/node": "^24.10.1"
   }
 }

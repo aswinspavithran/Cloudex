@@ -122,6 +122,21 @@ if ! command -v pnpm >/dev/null 2>&1 || [[ "$(pnpm --version)" != 11.* ]]; then
   npm install -g pnpm@11.5.0
 fi
 
+# 0c. Serverless API functions (api/): install deps + typecheck. Vercel
+#     bundles these with esbuild (no typecheck of its own), so the production
+#     build must catch API type errors here. Skipped loudly when the deps are
+#     not installed yet (first-run bootstrap installs them below).
+if [[ -f "$REPO_ROOT/api/package.json" || -f "$REPO_ROOT/package.json" ]]; then
+  if [[ ! -d "$REPO_ROOT/node_modules/firebase-admin" ]]; then
+    log "installing API function dependencies (firebase-admin)"
+    (cd "$REPO_ROOT" && pnpm install --prefer-offline >/dev/null 2>&1) \
+      || die "failed to install API function dependencies"
+  fi
+  (cd "$REPO_ROOT" && ./node_modules/.bin/tsc -p api/tsconfig.json --noEmit) \
+    || die "API functions failed typecheck (api/tsconfig.json)"
+  log "API functions typecheck: OK"
+fi
+
 ensure_rust() {
   # The pinned toolchain (rust-toolchain.toml at the repo root — the single
   # source of truth for our crates). The wasm32 target is required by the

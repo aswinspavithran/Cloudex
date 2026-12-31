@@ -13,7 +13,7 @@
  */
 export type ThemeName = "light" | "dark";
 
-export type DesktopAppId = "files" | "notepad" | "settings" | "browser";
+export type DesktopAppId = "files" | "notepad" | "settings" | "browser" | "storage";
 
 export interface DesktopWindowLayout {
   app: DesktopAppId;
