@@ -1,11 +1,21 @@
-import { Link, NavLink, Route, Routes } from "react-router-dom";
+import { Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { signOut, useAuth } from "./lib/firebase";
 import { HomePage } from "./pages/HomePage";
 import { SignInPage } from "./pages/SignInPage";
 import { Windows7Page } from "./pages/Windows7Page";
+import { BootCenterPage } from "./pages/BootCenterPage";
+import { Win7SetupPage } from "./pages/Win7SetupPage";
+import { CloudexDesktop } from "./cloudexos/CloudexDesktop";
 
 export default function App(): JSX.Element {
   const { user, ready, configured } = useAuth();
+  const location = useLocation();
+
+  // The Cloudex OS desktop is a full-viewport environment: it renders without
+  // the marketing shell (nav/footer) — the start menu owns navigation.
+  if (location.pathname === "/os") {
+    return <CloudexDesktop />;
+  }
 
   return (
     <div className="app-shell">
@@ -18,6 +28,9 @@ export default function App(): JSX.Element {
           <NavLink to="/" end>
             Home
           </NavLink>
+          {user || !configured ? (
+            <NavLink to="/boot-center">Boot Center</NavLink>
+          ) : null}
           <NavLink to="/windows7">Windows 7</NavLink>
         </nav>
         <div className="spacer" />
@@ -42,9 +55,11 @@ export default function App(): JSX.Element {
       </header>
 
       <main className="page">
-        <Routes>
+        <Routes location={location}>
           <Route path="/" element={<HomePage />} />
           <Route path="/login" element={<SignInPage />} />
+          <Route path="/boot-center" element={<BootCenterPage />} />
+          <Route path="/win7-setup" element={<Win7SetupPage />} />
           <Route path="/windows7" element={<Windows7Page />} />
           <Route path="*" element={<HomePage />} />
         </Routes>

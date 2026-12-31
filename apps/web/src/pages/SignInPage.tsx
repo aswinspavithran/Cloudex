@@ -32,7 +32,7 @@ export function SignInPage(): JSX.Element {
       } else {
         await createAccountWithEmail(email, password);
       }
-      navigate("/windows7");
+      navigate("/boot-center");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -45,7 +45,7 @@ export function SignInPage(): JSX.Element {
     setBusy(true);
     try {
       await signInWithGoogle();
-      navigate("/windows7");
+      navigate("/boot-center");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {

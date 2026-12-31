@@ -113,10 +113,20 @@ export function hostUrl(settings: Windows7Settings): string {
  *    Windows setup's internal reboots are handled by the host's coordinator,
  *    which auto-switches CD → HDD on the first guest reset.
  *  - With only `hddName`, the machine boots the installed Windows disk.
+ *  - `sharedDiskName` additionally attaches the account's Cloudex Shared
+ *    FAT32 volume as the IDE primary master (patch 0004) — Windows sees the
+ *    shared files on a real secondary hard disk.
+ *  - `autoStart` adds `?autoStart=1` (patch 0005) so the launched machine
+ *    actually starts without a second click in the host panel.
  */
 export function installHostUrl(
   settings: Windows7Settings,
-  disks: { hddName?: string | null; cdName?: string | null },
+  disks: {
+    hddName?: string | null;
+    cdName?: string | null;
+    sharedDiskName?: string | null;
+    autoStart?: boolean;
+  },
 ): string {
   const params = new URLSearchParams();
   params.set("vm", "machine");
@@ -126,5 +136,7 @@ export function installHostUrl(
   params.set("log", settings.logLevel);
   if (disks.hddName) params.set("hddDisk", disks.hddName);
   if (disks.cdName) params.set("cdDisk", disks.cdName);
+  if (disks.sharedDiskName) params.set("sharedDisk", disks.sharedDiskName);
+  if (disks.autoStart) params.set("autoStart", "1");
   return `/win7/bringup.html?${params.toString()}`;
 }

@@ -66,3 +66,51 @@ probe that opens a dot-file at the OPFS root in a short-lived worker — and
 selects OPFS when either the (fast-path) main-thread check or the worker
 probe passes. Verified in Chromium: the host selects `opfs`, adopts seeded
 `images/` files, and mounts them (`scripts/probe_install_handoff.py`).
+
+## 0004 — Shared-folder disk on the IDE primary master (`?sharedDisk=`)
+
+**Product code** (`apps/web/src/runtime/boot_disks_protocol.ts`,
+`apps/web/src/runtime/coordinator.ts`,
+`apps/web/src/workers/machine_cpu.worker.ts`,
+`apps/web/src/bringup_main.ts`). The machine runtime already uses
+`disk_id=0` (primary HDD, AHCI port 0) and `disk_id=1` (install media, IDE
+secondary master ATAPI); the IDE primary master ATA slot (`disk_id=2`) is a
+third writable disk the wasm `api.Machine` can attach from OPFS
+(`attach_ide_primary_master_disk_opfs_existing`). This patch wires that slot
+to a **shared-folder disk** so the Windows 7 guest sees the user's Cloudex
+Shared tree as a real secondary hard disk:
+
+- `SetBootDisksMessage` gains an additive `shared` disk (HDD-kind metadata,
+  raw format). It is never part of the disks-panel mount selection and never
+  influences boot-device policy — it is driven solely by the embedding host
+  via the `?sharedDisk=` URL hint (resolved like the 0002 hints: disk id,
+  name, or local file name, so the auto-adopted legacy `images/` file
+  `cloudex-shared-<uid>.img` resolves directly).
+- The coordinator normalizes/deduplicates it (treated as untrusted metadata),
+  strips it from IO-worker messages (the machine CPU worker owns the sync
+  handle), and re-applies it to restarted CPU workers.
+- `machineBootDisksToOpfsSpec` validates it (`kind="hdd"`, `format="raw"`,
+  OPFS, local) and returns its path.
+- The machine CPU worker attaches it via
+  `attach_ide_primary_master_disk_opfs_existing(_and_set_overlay_ref)` and
+  skips re-attachment while unchanged (`setBootDisks` is re-sent on
+  boot-policy flips during install; the OPFS sync handle is exclusive).
+
+The shared image itself (a FAT32 volume with the user's shared files) is
+built and re-imported by the Cloudex host code — see
+`apps/web/src/shared/storage/` (`fat32.ts`, `sharedBridge.ts`). Verified:
+patch chain 0001→0004 applies cleanly to the pinned commit, `tsc` clean,
+`boot_disks_protocol(.machine)`, `machine_disk_attach` and
+`coordinator_boot_disks` suites green (68 tests).
+
+## 0005 — Bring-up host autostart (`?autoStart=1`)
+
+**Product code** (`apps/web/src/bringup_main.ts`). Launching Windows from
+the Cloudex Boot Center opened the host with disks mounted but the machine
+itself waited for a second "Start workers" click inside the host panel.
+The patch adds an opt-in URL hint: when `autoStart=1` is present, the
+workers-panel start button is clicked once shortly after the panel is
+built (after the page's async config init settles inside the start
+handler). It goes through the normal start path — config await, disk
+selection, coordinator start — and never fires when a boot is already in
+progress. Absent by default, so the harness UI is unchanged.

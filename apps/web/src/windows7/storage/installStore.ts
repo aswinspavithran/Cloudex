@@ -1,12 +1,15 @@
 /**
  * Persistent state for the automatic Windows 7 installation flow.
  *
- * One install session is tracked at a time. The record survives browser
- * refreshes (localStorage) and the disk files it references live in OPFS
- * `images/` — so a refresh during the hours-long guest installation never
- * restarts it or corrupts the disk: the COW overlay keeps every guest write,
- * and on resume the machine boots the install media again (Windows setup
- * continues an in-progress installation it finds on disk).
+ * One install session per ACCOUNT (keyed by uid): records live at
+ * `cloudex.win7.install.<uid>.v1` and the disk files they reference are
+ * per-account names inside OPFS `images/` (`win7-<uid>.img`, …) so two
+ * accounts on the same browser profile can never see, boot or overwrite
+ * each other's virtual disks. The record survives browser refreshes
+ * (localStorage) — so a refresh during the hours-long guest installation
+ * never restarts it or corrupts the disk: the COW overlay keeps every guest
+ * write, and on resume the machine boots the install media again (Windows
+ * setup continues an in-progress installation it finds on disk).
  *
  * Completion detection is deliberately honest: the launcher probes the
  * installation disk's first sector (through the COW overlay) for a valid MBR
@@ -15,6 +18,7 @@
  * "installed" confirmation is the user's ("Windows booted") or the probe's
  * "bootable" state combined with a user confirmation, never a guess.
  */
+import { LOCAL_UID } from "../../lib/account";
 import { type DirHandleLike, readDiskHead, readOverlayBlock0 } from "./diskStore";
 
 export type InstallPhase =
@@ -42,12 +46,15 @@ export interface Windows7InstallRecord {
   completedAtMs?: number;
 }
 
-const STORAGE_KEY = "cloudex.win7.install.v1";
+const LEGACY_STORAGE_KEY = "cloudex.win7.install.v1";
 
-export function loadInstallRecord(): Windows7InstallRecord | null {
+/** Per-account storage key. */
+export function installRecordKey(uid: string): string {
+  return `cloudex.win7.install.${uid}.v1`;
+}
+
+function parseRecord(raw: string): Windows7InstallRecord | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<Windows7InstallRecord>;
     if (
       typeof parsed.diskFileName !== "string" ||
@@ -77,18 +84,43 @@ export function loadInstallRecord(): Windows7InstallRecord | null {
   }
 }
 
-export function saveInstallRecord(record: Windows7InstallRecord): void {
+/**
+ * Load the account's install record.
+ *
+ * Migration: the pre-accounts build kept one record globally
+ * (`cloudex.win7.install.v1`). The first account to sign in on a browser
+ * profile adopts that record (and its disks) once; afterwards every account
+ * reads only its own key.
+ */
+export function loadInstallRecord(uid: string = LOCAL_UID): Windows7InstallRecord | null {
+  const own = localStorage.getItem(installRecordKey(uid));
+  if (own !== null) return parseRecord(own);
+  try {
+    const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+    if (legacy === null) return null;
+    const record = parseRecord(legacy);
+    if (record) {
+      localStorage.setItem(installRecordKey(uid), JSON.stringify(record));
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+    }
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+export function saveInstallRecord(record: Windows7InstallRecord, uid: string = LOCAL_UID): void {
   const clean: Windows7InstallRecord = { ...record, updatedAtMs: Date.now() };
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
+    localStorage.setItem(installRecordKey(uid), JSON.stringify(clean));
   } catch {
     // Private mode / storage disabled: the session lives in memory only.
   }
 }
 
-export function clearInstallRecord(): void {
+export function clearInstallRecord(uid: string = LOCAL_UID): void {
   try {
-    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(installRecordKey(uid));
   } catch {
     // ignore
   }

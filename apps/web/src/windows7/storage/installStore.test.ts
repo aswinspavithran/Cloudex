@@ -203,3 +203,46 @@ describe("installStore probeInstallDisk", () => {
     expect(probe.status).toBe("missing");
   });
 });
+
+// ---------------------------------------------------------------------------
+// Per-account isolation
+// ---------------------------------------------------------------------------
+
+describe("installStore per-account isolation", () => {
+  beforeEach(() => {
+    store.clear();
+  });
+
+  const rec = (disk: string): Windows7InstallRecord => ({
+    diskFileName: disk,
+    diskName: disk.replace(".img", ""),
+    sizeMib: 32768,
+    isoFileName: "win7iso-a.iso",
+    ramMib: 2048,
+    phase: "installed",
+    createdAtMs: 1,
+    updatedAtMs: 1,
+  });
+
+  it("keeps every account's record under its own key", () => {
+    saveInstallRecord(rec("win7-a.img"), "uid-a");
+    saveInstallRecord(rec("win7-b.img"), "uid-b");
+    expect(loadInstallRecord("uid-a")?.diskFileName).toBe("win7-a.img");
+    expect(loadInstallRecord("uid-b")?.diskFileName).toBe("win7-b.img");
+    expect(loadInstallRecord("uid-c")).toBeNull();
+    // Clearing one account leaves the other untouched.
+    clearInstallRecord("uid-a");
+    expect(loadInstallRecord("uid-a")).toBeNull();
+    expect(loadInstallRecord("uid-b")?.diskFileName).toBe("win7-b.img");
+  });
+
+  it("migrates the pre-accounts legacy record to the first account once", () => {
+    store.set("cloudex.win7.install.v1", JSON.stringify(rec("win7-legacy.img")));
+    // First account adopts it…
+    expect(loadInstallRecord("first-user")?.diskFileName).toBe("win7-legacy.img");
+    // …the legacy key is gone, so a second account cannot adopt it too.
+    expect(store.has("cloudex.win7.install.v1")).toBe(false);
+    expect(loadInstallRecord("second-user")).toBeNull();
+    expect(loadInstallRecord("first-user")?.diskFileName).toBe("win7-legacy.img");
+  });
+});

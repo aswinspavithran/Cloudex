@@ -10,7 +10,7 @@
 import { useRef } from "react";
 
 export interface EmulatorControlsProps {
-  url: string;
+  url: string | null | undefined;
   onReload: () => void;
   viewportRef: React.RefObject<HTMLDivElement | null>;
   iframeRef: React.RefObject<HTMLIFrameElement>;
@@ -60,7 +60,16 @@ export function EmulatorControls({
       <button className="btn" type="button" onClick={() => void enterFullscreen()}>
         Fullscreen
       </button>
-      <a className="btn btn-ghost" href={url} target="_blank" rel="noreferrer">
+      <a
+        className="btn btn-ghost"
+        href={url ?? undefined}
+        target="_blank"
+        rel="noreferrer"
+        aria-disabled={!url}
+        onClick={(e) => {
+          if (!url) e.preventDefault();
+        }}
+      >
         Open standalone ↗
       </a>
     </div>

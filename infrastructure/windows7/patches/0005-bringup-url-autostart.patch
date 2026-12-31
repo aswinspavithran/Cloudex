@@ -1,0 +1,21 @@
+--- a/apps/web/src/bringup_main.ts
++++ b/apps/web/src/bringup_main.ts
+@@ -7619,6 +7619,18 @@
+     },
+   }) as HTMLButtonElement;
+ 
++  // URL-driven autostart (`?autoStart=1`), used by embedding hosts (e.g. the
++  // Cloudex launcher's install/boot pages) so a launched machine actually
++  // starts without a second click inside this panel. The click goes through
++  // the normal start path (config await, disk selection, coordinator start);
++  // it only fires once per page load and never when workers are already
++  // running.
++  if (new URLSearchParams(location.search).get("autoStart") === "1") {
++    window.setTimeout(() => {
++      if (!booting) startButton.click();
++    }, 250);
++  }
++
+   const restartButton = el("button", {
+     id: "workers-restart",
+     text: "Restart VM",

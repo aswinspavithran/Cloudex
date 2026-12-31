@@ -17,6 +17,8 @@
  *   5. "Boot Windows 7" reopens the emulator with only the HDD mounted.
  */
 import { useCallback, useEffect, useState } from "react";
+import { useAuth } from "../lib/firebase";
+import { uidOf } from "../lib/account";
 import { formatBytes } from "../lib/format";
 import { createBlankDisk, deleteDiskImage, importDiskFile } from "./storage/diskStore";
 import {
@@ -53,8 +55,16 @@ export function InstallWizard({
   settings: Windows7Settings;
   emulatorAvailable: boolean | null;
 }): JSX.Element {
-  const [record, setRecord] = useState<Windows7InstallRecord | null>(() => loadInstallRecord());
-  const [step, setStep] = useState<WizardStep>(() => (loadInstallRecord() ? "session" : "pick-iso"));
+  const { user } = useAuth();
+  const uid = uidOf(user);
+  const [record, setRecord] = useState<Windows7InstallRecord | null>(null);
+  const [step, setStep] = useState<WizardStep>("pick-iso");
+
+  useEffect(() => {
+    const rec = loadInstallRecord(uid);
+    setRecord(rec);
+    setStep(rec ? "session" : "pick-iso");
+  }, [uid]);
   const [isoFile, setIsoFile] = useState<File | null>(null);
   const [isoReport, setIsoReport] = useState<IsoValidationReport | null>(null);
   const [diskName, setDiskName] = useState("win7");
@@ -115,11 +125,11 @@ export function InstallWizard({
       setBusy(`Importing ${isoFile.name}… 0%`);
       const iso = await importDiskFile(isoFile, (written, total) => {
         setBusy(`Importing ${isoFile.name}… ${(100 * (written / total)).toFixed(0)}%`);
-      });
+      }, undefined, { asName: `win7iso-${uid}.iso` });
 
       // 2. Create the blank HDD — sparse, so this is instant even for 128 GiB.
       setBusy("Creating the blank virtual hard disk (sparse)…");
-      const disk = await createBlankDisk(safeName, diskSizeMib);
+      const disk = await createBlankDisk(`${safeName}-${uid}`, diskSizeMib);
 
       // 3. Persist the install session so a refresh resumes instead of
       //    restarting, then open the emulator with both disks mounted.
@@ -133,11 +143,11 @@ export function InstallWizard({
         createdAtMs: Date.now(),
         updatedAtMs: Date.now(),
       };
-      saveInstallRecord(rec);
+      saveInstallRecord(rec, uid);
       setRecord(rec);
       setBusy(null);
       setStep("session");
-      window.location.assign(`/emulator.html?mode=install&t=${Date.now()}`);
+      window.location.assign(`/emulator.html?mode=install&uid=${encodeURIComponent(uid)}&t=${Date.now()}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setBusy(null);
@@ -147,12 +157,12 @@ export function InstallWizard({
 
   const onResume = () => {
     if (!record) return;
-    window.location.assign(`/emulator.html?mode=install&t=${Date.now()}`);
+    window.location.assign(`/emulator.html?mode=install&uid=${encodeURIComponent(uid)}&t=${Date.now()}`);
   };
 
   const onBootWindows = () => {
     if (!record) return;
-    window.location.assign(`/emulator.html?mode=boot&t=${Date.now()}`);
+    window.location.assign(`/emulator.html?mode=boot&uid=${encodeURIComponent(uid)}&t=${Date.now()}`);
   };
 
   const onMarkInstalled = () => {
@@ -162,7 +172,7 @@ export function InstallWizard({
       phase: "installed",
       completedAtMs: Date.now(),
     };
-    saveInstallRecord(next);
+    saveInstallRecord(next, uid);
     setRecord(next);
   };
 
@@ -174,7 +184,7 @@ export function InstallWizard({
     } catch {
       // The base disk may already be gone; the record is cleared regardless.
     }
-    clearInstallRecord();
+    clearInstallRecord(uid);
     setRecord(null);
     setProbe(null);
     setIsoFile(null);

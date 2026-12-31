@@ -72,12 +72,25 @@ if [[ -d "$REPO_ROOT/.git" ]]; then
 fi
 
 # 0b. Carried Aero patches (infrastructure/windows7/patches/). Product-code
-#     patches (e.g. 0002 bringup mount hints, 0003 OPFS backend probe) are part
-#     of the host build, so apply them here too — not only in scripts/setup.sh.
+#     patches (e.g. 0002 bringup mount hints, 0004 shared-folder disk) are part
+#     of the host build, so apply them here too.
 #     Idempotent: skips already-applied. `git apply` also works on a tarball
 #     checkout (no .git inside the Aero tree) — patches are plain file diffs.
+#     When later patches overlap earlier patches' context (git cannot classify
+#     a partially-patched tree), the tree is reset to the pin and every patch
+#     is re-applied in order — the deterministic state.
 PATCH_DIR="$REPO_ROOT/infrastructure/windows7/patches"
+apply_all_carried_patches() {
+  local patch name
+  for patch in "$PATCH_DIR"/*.patch; do
+    name="$(basename "$patch")"
+    git -C "$AERO_DIR" apply "$patch" \
+      || die "carried patch $name does not apply to the pinned Aero commit"
+    log "carried patch applied: $name"
+  done
+}
 if compgen -G "$PATCH_DIR/*.patch" > /dev/null; then
+  unclassified=0
   for patch in "$PATCH_DIR"/*.patch; do
     name="$(basename "$patch")"
     if git -C "$AERO_DIR" apply --check "$patch" 2>/dev/null; then
@@ -86,9 +99,17 @@ if compgen -G "$PATCH_DIR/*.patch" > /dev/null; then
     elif git -C "$AERO_DIR" apply --reverse --check "$patch" 2>/dev/null; then
       log "carried patch already applied: $name"
     else
-      die "carried patch $name does not apply to the pinned Aero commit"
+      # Overlapping patch context (e.g. 0004 extends regions 0002 added).
+      # Rebuild the deterministic pin+patches state instead of guessing.
+      unclassified=1
+      break
     fi
   done
+  if [[ "$unclassified" -eq 1 ]]; then
+    log "carried-patch state not classifiable — resetting the Aero tree to the pin and re-applying in order"
+    git -C "$AERO_DIR" checkout -- . 2>/dev/null || true
+    apply_all_carried_patches
+  fi
 else
   log "no carried Aero patches"
 fi

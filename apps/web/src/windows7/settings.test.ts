@@ -92,3 +92,26 @@ describe("settings", () => {
     expect(params.get("cdDisk")).toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Shared-disk URL hint (patch 0004 wiring)
+// ---------------------------------------------------------------------------
+
+describe("installHostUrl shared disk", () => {
+  it("attaches the shared disk via ?sharedDisk= when provided", () => {
+    const url = installHostUrl(loadSettings(), {
+      hddName: "win7-a.img",
+      cdName: null,
+      sharedDiskName: "cloudex-shared-a.img",
+    });
+    const params = new URLSearchParams(url.split("?")[1]);
+    expect(params.get("hddDisk")).toBe("win7-a.img");
+    expect(params.get("cdDisk")).toBeNull();
+    expect(params.get("sharedDisk")).toBe("cloudex-shared-a.img");
+  });
+
+  it("omits the hint when no shared disk is attached (install mode)", () => {
+    const url = installHostUrl(loadSettings(), { hddName: "win7.img", cdName: "win7iso.iso" });
+    expect(url).not.toContain("sharedDisk=");
+  });
+});

@@ -1,0 +1,153 @@
+/**
+ * SettingsApp — Cloudex OS settings.
+ *
+ * Theme and wallpaper (applied immediately, persisted with the session),
+ * default OS preference (applies at the next sign-in), account info, and an
+ * honest storage report (browser quota estimate + real Cloudex Shared
+ * usage). The storage view never deletes anything by itself.
+ */
+import { useEffect, useState } from "react";
+import { signOut, useAuth } from "../../lib/firebase";
+import { accountLabel, isLocalAccount } from "../../lib/account";
+import { formatBytes } from "../../lib/format";
+import { storageEstimate } from "../../windows7/storage/diskStore";
+import { sharedUsageBytes } from "../../shared/storage/sharedStore";
+import {
+  type DefaultOsPref,
+  loadDefaultOs,
+  loadLastUsedOs,
+  saveDefaultOs,
+} from "../prefs";
+import { WALLPAPERS, type ThemeName } from "../session";
+
+export function SettingsApp({
+  uid,
+  theme,
+  wallpaper,
+  onTheme,
+  onWallpaper,
+}: {
+  uid: string;
+  theme: ThemeName;
+  wallpaper: string;
+  onTheme: (theme: ThemeName) => void;
+  onWallpaper: (wallpaper: string) => void;
+}): JSX.Element {
+  const { configured, user } = useAuth();
+  const [defaultOs, setDefaultOs] = useState<DefaultOsPref>("boot-center");
+  const [quota, setQuota] = useState<{ usage: number; quota: number } | null>(null);
+  const [shared, setShared] = useState<number | null>(null);
+
+  useEffect(() => {
+    setDefaultOs(loadDefaultOs(uid));
+    void storageEstimate().then(setQuota);
+    void sharedUsageBytes(uid)
+      .then(setShared)
+      .catch(() => setShared(null));
+  }, [uid]);
+
+  const lastUsed = loadLastUsedOs(uid);
+
+  return (
+    <div className="settingsapp">
+      <section className="settings-section">
+        <h3>Appearance</h3>
+        <div className="settings-row">
+          <span>Theme</span>
+          <div className="segmented">
+            <button
+              type="button"
+              className={theme === "light" ? "active" : ""}
+              onClick={() => onTheme("light")}
+            >
+              Light
+            </button>
+            <button
+              type="button"
+              className={theme === "dark" ? "active" : ""}
+              onClick={() => onTheme("dark")}
+            >
+              Dark
+            </button>
+          </div>
+        </div>
+        <div className="settings-row">
+          <span>Wallpaper</span>
+          <div className="segmented">
+            {WALLPAPERS.map((w) => (
+              <button
+                key={w}
+                type="button"
+                className={`wallpaper-chip wallpaper-${w} ${wallpaper === w ? "active" : ""}`}
+                onClick={() => onWallpaper(w)}
+                title={w}
+              />
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-section">
+        <h3>Operating system</h3>
+        <div className="settings-row">
+          <span>Default at sign-in</span>
+          <select
+            value={defaultOs}
+            onChange={(e) => {
+              const pref = e.target.value as DefaultOsPref;
+              setDefaultOs(pref);
+              saveDefaultOs(uid, pref);
+            }}
+          >
+            <option value="boot-center">Always show the Boot Center</option>
+            <option value="cloudex-os">Go straight to Cloudex OS</option>
+            <option value="windows7">Go straight to Windows 7 (once installed)</option>
+          </select>
+        </div>
+        <p className="muted xsmall">
+          Last used: {lastUsed ? `${lastUsed.os === "cloudex-os" ? "Cloudex OS" : "Windows 7"}` : "—"}
+          {lastUsed ? ` · ${new Date(lastUsed.atMs).toLocaleString()}` : ""}
+        </p>
+      </section>
+
+      <section className="settings-section">
+        <h3>Account</h3>
+        <p>
+          <strong>{accountLabel(user)}</strong>
+          {isLocalAccount(uid) ? " · local mode (this browser profile)" : ""}
+        </p>
+        {configured ? (
+          <button className="btn btn-sm" type="button" onClick={() => void signOut()}>
+            Sign out
+          </button>
+        ) : (
+          <p className="muted xsmall">
+            No Firebase project is configured on this deployment, so accounts live on this device
+            only.
+          </p>
+        )}
+      </section>
+
+      <section className="settings-section">
+        <h3>Storage</h3>
+        {quota ? (
+          <div className="meter" role="img" aria-label={`Storage ${formatBytes(quota.usage)} of ${formatBytes(quota.quota)} used`}>
+            <span
+              className="meter-fill"
+              style={{ width: `${Math.min(100, (100 * quota.usage) / quota.quota).toFixed(1)}%` }}
+            />
+          </div>
+        ) : null}
+        <p className="muted xsmall">
+          Browser storage: {quota ? `${formatBytes(quota.usage)} of ${formatBytes(quota.quota)} estimated` : "estimate unavailable"}
+          {shared !== null ? ` · Cloudex Shared: ${formatBytes(shared)}` : ""}
+        </p>
+        <p className="muted xsmall">
+          Everything (files, virtual disks, the Windows system) is stored on this device in your
+          browser's private storage. It is never uploaded. Cross-device sync is not part of the free
+          tier — signing in on another device starts a fresh Cloudex Shared folder there.
+        </p>
+      </section>
+    </div>
+  );
+}

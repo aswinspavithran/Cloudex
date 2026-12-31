@@ -98,8 +98,12 @@ export async function importDiskFile(
   file: File,
   onProgress?: (writtenBytes: number, totalBytes: number) => void,
   root?: DirHandleLike,
+  opts?: { asName?: string },
 ): Promise<DiskImageInfo> {
-  const name = safeDiskName(file.name);
+  // `asName` lets the caller namespace the stored image per account (e.g.
+  // `win7iso-<uid>.iso`) so two accounts importing the same file never
+  // overwrite each other's media. The extension is preserved.
+  const name = safeDiskName(opts?.asName ?? file.name);
   if (!name) {
     throw new Error(`"${file.name}" is not a valid disk image name (letters, digits, ".", "-", "_" only).`);
   }

@@ -1,0 +1,344 @@
+diff --git a/apps/web/src/runtime/boot_disks_protocol.ts b/apps/web/src/runtime/boot_disks_protocol.ts
+index 12e2277..590566a 100644
+--- a/apps/web/src/runtime/boot_disks_protocol.ts
++++ b/apps/web/src/runtime/boot_disks_protocol.ts
+@@ -24,12 +24,25 @@ export type SetBootDisksMessage = {
+    * machine runtime's active-boot-device reporting instead.
+    */
+   bootDevice?: "hdd" | "cdrom";
++  /**
++   * Optional shared-folder disk (Cloudex Shared) for the canonical machine runtime.
++   *
++   * When set, the machine worker attaches this raw OPFS image as the IDE primary master ATA disk
++   * (`disk_id=2`) — the third writable slot — in addition to the primary HDD (AHCI port 0) and
++   * install media (IDE secondary master ATAPI), so the guest sees a secondary FAT32 volume (the
++   * per-account shared-folder bridge).
++   *
++   * Unlike `hdd`/`cd`, this slot is additive: it is driven by the embedding host via the
++   * `?sharedDisk=` URL hint, never by the disks-panel mount selection, and it never influences
++   * boot-device policy (the shared volume is not bootable media).
++   */
++  shared?: DiskImageMetadata | null;
+ };
+ 
+ export function emptySetBootDisksMessage(): SetBootDisksMessage {
+   // Use a null-prototype mounts record so callers never observe inherited IDs (e.g. if
+   // `Object.prototype.hddId` is polluted).
+-  return { type: "setBootDisks", mounts: Object.create(null) as MountConfig, hdd: null, cd: null };
++  return { type: "setBootDisks", mounts: Object.create(null) as MountConfig, hdd: null, cd: null, shared: null };
+ }
+ 
+ function isObjectLikeRecord(value: unknown): value is Record<string, unknown> {
+@@ -91,10 +104,16 @@ export function normalizeSetBootDisksMessage(msg: unknown): SetBootDisksMessage
+   const hdd = normalizeDiskMeta(hddRaw, "hdd");
+   const cd = normalizeDiskMeta(cdRaw, "cd");
+ 
++  // The shared slot reuses HDD-kind metadata (a raw disk image); it is additive and never
++  // boot media, so a `cd`-kind or absent value simply normalizes to null.
++  const sharedRaw = hasOwn(rec, "shared") ? rec.shared : undefined;
++  const shared = normalizeDiskMeta(sharedRaw, "hdd");
++
+   const bootDeviceRaw = hasOwn(rec, "bootDevice") ? rec.bootDevice : undefined;
+   const bootDevice = bootDeviceRaw === "hdd" || bootDeviceRaw === "cdrom" ? bootDeviceRaw : undefined;
+ 
+-  return bootDevice ? { type: "setBootDisks", mounts, hdd, cd, bootDevice } : { type: "setBootDisks", mounts, hdd, cd };
++  const base: SetBootDisksMessage = { type: "setBootDisks", mounts, hdd, cd, shared };
++  return bootDevice ? { ...base, bootDevice } : base;
+ }
+ 
+ // -----------------------------------------------------------------------------
+@@ -122,6 +141,14 @@ export type MachineBootDisksOpfsSpec = Readonly<{
+    * When null, the machine should eject/detach the install media.
+    */
+   cd: Readonly<{ meta: DiskImageMetadata; path: string }> | null;
++  /**
++   * Optional shared-folder disk attachment spec (`disk_id=2`, IDE primary master ATA).
++   *
++   * When null, no shared disk is attached (an existing attachment is left in place; the
++   * embedding host mounts the shared volume for the whole browser session, so it never
++   * needs to be detached mid-session).
++   */
++  shared: Readonly<{ meta: DiskImageMetadata; path: string }> | null;
+   /**
+    * BIOS boot drive number (`DL`) to use after applying the disk attachments.
+    *
+@@ -237,6 +264,25 @@ export function machineBootDisksToOpfsSpec(
+     cd = { meta, path: opfsPathForDisk(meta) };
+   }
+ 
++  let shared: MachineBootDisksOpfsSpec["shared"] = null;
++  if (msg.shared) {
++    const meta = msg.shared;
++    const label = "bootDisks.shared";
++    assertMachineRuntimeLocalOpfsDisk(meta, label);
++    const metaRec = meta as unknown as Record<string, unknown>;
++    const kind = hasOwn(metaRec, "kind") ? metaRec.kind : undefined;
++    if (kind !== "hdd") {
++      throw new Error(`${label}: expected kind="hdd" (${formatDiskMeta(meta)})`);
++    }
++    const format = hasOwn(metaRec, "format") ? metaRec.format : undefined;
++    if (format !== "raw") {
++      // The shared bridge materializes a raw FAT32 volume; sparse containers would need
++      // overlay semantics the bridge does not implement.
++      throw new Error(`${label}: unsupported format (expected "raw") (${formatDiskMeta(meta)})`);
++    }
++    shared = { meta, path: opfsPathForDisk(meta) };
++  }
++
+   const bootDrive =
+     msg.bootDevice === "cdrom" && cd
+       ? 0xe0
+@@ -245,5 +291,6 @@ export function machineBootDisksToOpfsSpec(
+         : cd
+           ? 0xe0
+           : 0x80;
+-  return { hdd, cd, bootDrive };
++  // The shared disk never participates in boot-device selection (not boot media).
++  return { hdd, cd, shared, bootDrive };
+ }
+diff --git a/apps/web/src/runtime/coordinator.ts b/apps/web/src/runtime/coordinator.ts
+index da57401..731c218 100644
+--- a/apps/web/src/runtime/coordinator.ts
++++ b/apps/web/src/runtime/coordinator.ts
+@@ -1149,7 +1149,12 @@ export class WorkerCoordinator {
+    * - machine: the CPU worker is `machine_cpu.worker.ts` and owns OPFS disk handles; the I/O worker
+    *   only needs mount IDs, so we omit disk metadata to avoid competing SyncAccessHandles.
+    */
+-  setBootDisks(mounts: MountConfig, hdd: DiskImageMetadata | null, cd: DiskImageMetadata | null): void {
++  setBootDisks(
++    mounts: MountConfig,
++    hdd: DiskImageMetadata | null,
++    cd: DiskImageMetadata | null,
++    shared?: DiskImageMetadata | null,
++  ): void {
+     const prev = this.bootDisks;
+     // Disk selection is canonically keyed off the DiskManager mounts (IDs), not the optional disk
+     // metadata objects. The metadata can briefly be null (e.g. missing/late-loaded) while the mounts
+@@ -1208,6 +1213,14 @@ export class WorkerCoordinator {
+     const nextHdd = normalizeDisk("hdd", nextMountHddId, hdd, prev?.hdd);
+     const nextCd = normalizeDisk("cd", nextMountCdId, cd, prev?.cd);
+ 
++    // The shared slot is additive (URL-hint driven) and has no mount ID; accept the metadata
++    // as-is when its own `kind` is "hdd" (treated as untrusted input, like every disk metadata).
++    const normalizeSharedDisk = (next: DiskImageMetadata | null | undefined): DiskImageMetadata | null => {
++      if (!next) return null;
++      return normalizeDiskKind(next) === "hdd" ? next : null;
++    };
++    const nextShared = normalizeSharedDisk(shared);
++
+     // Disk selection changes are detected using mount IDs when available, otherwise fall back to
+     // the disk metadata IDs. This keeps machine-runtime boot-device policy stable even when disk
+     // metadata is temporarily null, while still letting legacy callers that omit mounts behave
+@@ -1223,7 +1236,7 @@ export class WorkerCoordinator {
+     const prevBootDevicePolicy = prevBootDeviceRaw === "hdd" || prevBootDeviceRaw === "cdrom" ? prevBootDeviceRaw : undefined;
+     const bootDevice = disksChanged ? defaultBootDevice : prevBootDevicePolicy ?? defaultBootDevice;
+ 
+-    const msg: SetBootDisksMessage = { ...emptySetBootDisksMessage(), mounts: canonicalMounts, hdd: nextHdd, cd: nextCd, bootDevice };
++    const msg: SetBootDisksMessage = { ...emptySetBootDisksMessage(), mounts: canonicalMounts, hdd: nextHdd, cd: nextCd, shared: nextShared, bootDevice };
+     this.bootDisks = msg;
+ 
+     // When nothing about the effective selection changed, avoid re-broadcasting to workers. This
+@@ -1351,6 +1364,8 @@ export class WorkerCoordinator {
+     const prevCdKey = diskOpenKey(prev?.cd);
+     const nextHddKey = diskOpenKey(nextHdd);
+     const nextCdKey = diskOpenKey(nextCd);
++    const prevSharedKey = diskOpenKey(prev?.shared);
++    const nextSharedKey = diskOpenKey(nextShared);
+     const prevBootDeviceRaw2 =
+       prev && typeof prev === "object" && hasOwn(prev as object, "bootDevice") ? (prev as { bootDevice?: unknown }).bootDevice : undefined;
+     const prevBootDevice = prevBootDeviceRaw2 === "hdd" || prevBootDeviceRaw2 === "cdrom" ? prevBootDeviceRaw2 : "";
+@@ -1360,6 +1375,7 @@ export class WorkerCoordinator {
+       prevMountCdId === nextMountCdId &&
+       prevHddKey === nextHddKey &&
+       prevCdKey === nextCdKey &&
++      prevSharedKey === nextSharedKey &&
+       prevBootDevice === bootDevice
+     ) {
+       return;
+@@ -1368,8 +1384,10 @@ export class WorkerCoordinator {
+     const vmRuntime = this.activeConfig?.vmRuntime ?? "legacy";
+ 
+     // In machine runtime mode, the CPU worker owns OPFS disks. Avoid sending disk metadata to the IO worker
+-    // so it doesn't open a competing SyncAccessHandle (InUse).
+-    const ioMsg = vmRuntime === "machine" ? { ...msg, hdd: null, cd: null } : msg;
++    // so it doesn't open a competing SyncAccessHandle (InUse). The shared disk is machine-runtime
++    // only (IDE primary master attach happens in the CPU worker), so strip it from the IO message
++    // in every runtime.
++    const ioMsg = vmRuntime === "machine" ? { ...msg, hdd: null, cd: null, shared: null } : { ...msg, shared: null };
+ 
+     // Forward to the workers that care. `io.worker.ts` blocks READY on receiving this message.
+     // - legacy: IO worker opens disks; CPU worker uses this as a "VM active" signal for demo policies.
+@@ -2412,8 +2430,9 @@ export class WorkerCoordinator {
+         const vmRuntime = this.activeConfig?.vmRuntime ?? "legacy";
+         const base: SetBootDisksMessage = this.bootDisks ?? emptySetBootDisksMessage();
+         // In machine runtime mode, the CPU worker owns OPFS disks. Never send disk metadata to IO
+-        // so it doesn't open a competing SyncAccessHandle (InUse).
+-        const msg = vmRuntime === "machine" ? { ...base, hdd: null, cd: null } : base;
++        // so it doesn't open a competing SyncAccessHandle (InUse). The shared disk is likewise
++        // machine-runtime only; strip it from the IO message in every runtime.
++        const msg = vmRuntime === "machine" ? { ...base, hdd: null, cd: null, shared: null } : { ...base, shared: null };
+         worker.postMessage(msg);
+       } catch {
+         // Best-effort; worker may not be ready to accept structured messages yet.
+diff --git a/apps/web/src/workers/machine_cpu.worker.ts b/apps/web/src/workers/machine_cpu.worker.ts
+index fad6870..2ca8b47 100644
+--- a/apps/web/src/workers/machine_cpu.worker.ts
++++ b/apps/web/src/workers/machine_cpu.worker.ts
+@@ -165,6 +165,10 @@ let pendingBootDevice: MachineCpuBootDevice = "hdd";
+ // Last boot disk selection successfully applied to the Machine. Used to decide whether an HDD is
+ // present when handling guest resets (avoid looping on install media).
+ let currentBootDisks: SetBootDisksMessage | null = null;
++// Path of the shared-folder disk (Cloudex Shared, disk_id=2 IDE primary master) currently
++// attached to the machine. `setBootDisks` is re-sent on boot-policy flips during install, so
++// skip re-attaching an unchanged shared volume (the attach API opens an exclusive OPFS handle).
++let attachedSharedDiskPath: string | null = null;
+ 
+ type InputBatchMessage = {
+   type: "in:input-batch";
+@@ -2213,6 +2217,42 @@ async function applyBootDisks(msg: SetBootDisksMessage): Promise<void> {
+     changed = true;
+   }
+ 
++  // Cloudex Shared: attach the per-account shared volume as the IDE primary master ATA disk
++  // (`disk_id=2`) — the third writable slot (primary HDD is AHCI port 0, install media is IDE
++  // secondary master ATAPI). The guest sees a secondary FAT32 hard disk. Raw images only: the
++  // shared bridge materializes a plain FAT32 volume. The slot is additive host configuration, so
++  // an absent `shared` leaves any existing attachment in place (no mid-session detach), and an
++  // unchanged path is skipped (exclusive OPFS sync handle).
++  if (msg.shared) {
++    const sharedPlan = planMachineBootDiskAttachment(msg.shared, "hdd");
++    if (sharedPlan.format !== "raw") {
++      throw new Error(`setBootDisks: shared disk must be a raw image (got format="${sharedPlan.format}")`);
++    }
++    const sharedPath = sharedPlan.opfsPath;
++    if (attachedSharedDiskPath !== sharedPath) {
++      const attachShared =
++        (m as unknown as { attach_ide_primary_master_disk_opfs_existing_and_set_overlay_ref?: unknown })
++          .attach_ide_primary_master_disk_opfs_existing_and_set_overlay_ref ??
++        (m as unknown as { attachIdePrimaryMasterDiskOpfsExistingAndSetOverlayRef?: unknown })
++          .attachIdePrimaryMasterDiskOpfsExistingAndSetOverlayRef ??
++        (m as unknown as { attach_ide_primary_master_disk_opfs_existing?: unknown })
++          .attach_ide_primary_master_disk_opfs_existing ??
++        (m as unknown as { attachIdePrimaryMasterDiskOpfsExisting?: unknown })
++          .attachIdePrimaryMasterDiskOpfsExisting;
++      if (typeof attachShared !== "function") {
++        throw new Error("Machine IDE primary master OPFS attach export is unavailable in this WASM build.");
++      }
++      try {
++        await maybeAwait((attachShared as (path: string) => unknown).call(m, sharedPath));
++      } catch (err) {
++        const message = formatOneLineError(err, 512);
++        throw new Error(`setBootDisks: failed to attach shared disk (disk_id=2) path=${sharedPath}: ${message}`);
++      }
++      attachedSharedDiskPath = sharedPath;
++      changed = true;
++    }
++  }
++
+   if (changed) {
+     // Enable/disable the firmware "CD-first when present" policy when available. When enabled, we
+     // keep the configured `boot_drive` as HDD0 and let firmware temporarily switch `DL` to CD0 for
+@@ -2733,6 +2773,11 @@ async function runLoop(): Promise<void> {
+           const contextParts: string[] = [];
+           if (msg.hdd) contextParts.push(`hdd=${hddName || "?"}#${hddId || "?"}`);
+           if (msg.cd) contextParts.push(`cd=${cdName || "?"}#${cdId || "?"}`);
++          if (msg.shared) {
++            const sharedRec = msg.shared as { fileName?: unknown; name?: unknown };
++            const sharedName = String(sharedRec.fileName ?? sharedRec.name ?? "?");
++            contextParts.push(`shared=${sharedName}`);
++          }
+           const context = contextParts.length ? ` (${contextParts.join(", ")})` : "";
+           const fullMessage = `[machine_cpu] setBootDisks failed${context}: ${message}`;
+           pushEvent({ kind: "log", level: "error", message: fullMessage });
+@@ -3396,6 +3441,7 @@ ctx.onmessage = (ev) => {
+       const warnings: string[] = [];
+       if (bootDisks.hdd) warnings.push(...planMachineBootDiskAttachment(bootDisks.hdd, "hdd").warnings);
+       if (bootDisks.cd) warnings.push(...planMachineBootDiskAttachment(bootDisks.cd, "cd").warnings);
++      if (bootDisks.shared) warnings.push(...planMachineBootDiskAttachment(bootDisks.shared, "hdd").warnings);
+       for (const w of warnings) {
+         // eslint-disable-next-line no-console
+         console.warn(`[machine_cpu.worker] ${w}`);
+--- a/apps/web/src/bringup_main.ts
++++ b/apps/web/src/bringup_main.ts
+@@ -225,7 +225,13 @@
+ });
+ let frameScheduler: FrameSchedulerHandle | null = null;
+ 
+-type BootDiskSelection = { mounts: MountConfig; hdd?: DiskImageMetadata; cd?: DiskImageMetadata };
++type BootDiskSelection = {
++  mounts: MountConfig;
++  hdd?: DiskImageMetadata;
++  cd?: DiskImageMetadata;
++  /** Additive shared-folder disk (`?sharedDisk=` hint; machine runtime attaches it as disk_id=2). */
++  shared?: DiskImageMetadata | null;
++};
+ type OpenedDisk = { meta: DiskImageMetadata; open: OpenResult };
+ type OpenedBootDisks = { client: RuntimeDiskClient; mounts: MountConfig; hdd?: OpenedDisk; cd?: OpenedDisk };
+ 
+@@ -350,16 +356,38 @@
+   }
+ }
+ 
++// URL-driven shared-folder disk hint (`?sharedDisk=`).
++//
++// Resolves a single raw disk image (typically a per-account FAT32 "Cloudex Shared" volume
++// auto-adopted from the legacy OPFS `images/` directory) that the machine runtime attaches as
++// the IDE primary master disk (`disk_id=2`) *in addition to* the selected HDD/CD mounts — so
++// the guest sees a secondary hard disk with the shared files on it. Unlike the hdd/cd hints it
++// never touches the stored mount selection: the shared slot is additive and host-driven (the
++// Cloudex launcher passes the current user's shared image on every Windows launch), and it is
++// ignored in the legacy IO-worker runtime (no third disk slot there).
++//
++// Best-effort: a ref that does not resolve (or resolves to a non-HDD kind, e.g. an ISO) leaves
++// the slot empty rather than blanking an existing selection.
++async function resolveUrlSharedDiskHint(disks: DiskImageMetadata[]): Promise<DiskImageMetadata | null> {
++  const params = new URLSearchParams(location.search);
++  const ref = params.get("sharedDisk");
++  if (!ref) return null;
++  const resolved = resolveLegacyActiveDiskImageRef(disks, ref);
++  return resolved?.kind === "hdd" ? resolved : null;
++}
++
+ async function getBootDiskSelection(manager: DiskManager): Promise<BootDiskSelection> {
+   await ensureLegacyOpfsImagesAdopted(manager);
+   const [disks, mounts] = await Promise.all([manager.listDisks(), manager.getMounts()]);
+   let nextMounts = await maybeApplyLegacyActiveDiskImageMountHint(manager, disks, mounts);
+   nextMounts = await applyUrlBootDiskMountHints(manager, disks, nextMounts);
++  const shared = await resolveUrlSharedDiskHint(disks);
+   const byId = new Map(disks.map((d) => [d.id, d]));
+   return {
+     mounts: nextMounts,
+     hdd: nextMounts.hddId ? byId.get(nextMounts.hddId) : undefined,
+     cd: nextMounts.cdId ? byId.get(nextMounts.cdId) : undefined,
++    shared,
+   };
+ }
+ 
+@@ -3262,7 +3290,8 @@
+       const byId = new Map(disks.map((d) => [d.id, d]));
+       const hdd = mounts.hddId ? byId.get(mounts.hddId) ?? null : null;
+       const cd = mounts.cdId ? byId.get(mounts.cdId) ?? null : null;
+-      workerCoordinator.setBootDisks(mounts, hdd, cd);
++      const shared = await resolveUrlSharedDiskHint(disks);
++      workerCoordinator.setBootDisks(mounts, hdd, cd, shared);
+     } catch {
+       // ignore best-effort runtime sync
+     }
+@@ -7475,7 +7504,7 @@
+         const selection = await getBootDiskSelection(diskManager);
+         // Inform the worker coordinator before starting so it can route audio/mic ring ownership
+         // correctly (legacy demo vs legacy VM mode).
+-        workerCoordinator.setBootDisks(selection.mounts, selection.hdd ?? null, selection.cd ?? null);
++        workerCoordinator.setBootDisks(selection.mounts, selection.hdd ?? null, selection.cd ?? null, selection.shared ?? null);
+ 
+         // When no boot disks are mounted, the workers panel runs in a lightweight demo mode
+         // (shared framebuffer + input capture). Avoid reserving a full VM-sized guest RAM/VRAM
+@@ -7606,7 +7635,7 @@
+         // the last boot.
+         const diskManager = await diskManagerPromise;
+         const selection = await getBootDiskSelection(diskManager);
+-        workerCoordinator.setBootDisks(selection.mounts, selection.hdd ?? null, selection.cd ?? null);
++        workerCoordinator.setBootDisks(selection.mounts, selection.hdd ?? null, selection.cd ?? null, selection.shared ?? null);
+       } catch (err) {
+         error.textContent = formatUiErrorMessage(err);
+       }
