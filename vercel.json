@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
   "buildCommand": "bash ./infrastructure/windows7/build/build-emulator.sh",
   "outputDirectory": "apps/web/dist",
   "headers": [

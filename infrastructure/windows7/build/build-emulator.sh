@@ -33,15 +33,49 @@ die() { printf '\033[1;31m[cloudex] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 # ---------------------------------------------------------------------------
 # 0. Prerequisites
 # ---------------------------------------------------------------------------
+
+# 0a. Aero source (pinned git submodule at infrastructure/windows7/aero).
+#
+#     Vercel does NOT initialize git submodules, so this script bootstraps the
+#     pinned source itself: first via `git submodule update --init --recursive`
+#     (works whenever the checkout carries .git metadata — local clones and
+#     Vercel's build image), and — if that is unavailable — by fetching the
+#     exact pinned commit as a tarball from GitHub. Either way the source tree
+#     ends up at the pinned commit and nothing Aero is committed to this repo.
+AERO_PIN="a9c285941109cd85ac858a4bcd255fa5e6e15389" # keep in sync with the submodule gitlink
 if [[ ! -f "$AERO_DIR/Cargo.toml" ]]; then
-  die "Aero submodule missing at infrastructure/windows7/aero.
-       Run: git submodule update --init --recursive
-       (then bash scripts/setup.sh)"
+  log "Aero source missing — bootstrapping the pinned submodule"
+  if git -C "$REPO_ROOT" submodule update --init --recursive >/dev/null 2>&1 \
+     && [[ -f "$AERO_DIR/Cargo.toml" ]]; then
+    log "Aero submodule cloned via git"
+  else
+    log "git submodule init unavailable — fetching the pinned Aero tarball"
+    command -v curl >/dev/null || die "curl is required to fetch the Aero source"
+    rm -rf "$AERO_DIR"
+    mkdir -p "$AERO_DIR"
+    curl -fsSL --retry 3 --retry-delay 2 \
+      "https://codeload.github.com/wilsonzlin/aero/tar.gz/$AERO_PIN" \
+      | tar -xzf - -C "$AERO_DIR" --strip-components=1
+    [[ -f "$AERO_DIR/Cargo.toml" ]] \
+      || die "failed to fetch the Aero source (pin $AERO_PIN) from GitHub"
+    log "Aero source fetched from the pinned tarball"
+  fi
 fi
 
-# Carried Aero patches (infrastructure/windows7/patches/). Product-code patches
-# (e.g. 0002 bringup mount hints) are part of the host build, so apply them
-# here too — not only in scripts/setup.sh. Idempotent: skips already-applied.
+# Guard against pin drift: if git metadata is available, the submodule gitlink
+# and the pinned SHA used for the tarball fallback must agree.
+if [[ -d "$REPO_ROOT/.git" ]]; then
+  gitlink="$(git -C "$REPO_ROOT" ls-tree HEAD infrastructure/windows7/aero | awk '{print $3}')"
+  if [[ -n "$gitlink" && "$gitlink" != "$AERO_PIN" ]]; then
+    die "Aero pin drift: gitlink=$gitlink but AERO_PIN=$AERO_PIN. Update AERO_PIN in build-emulator.sh (and re-verify the carried patches)."
+  fi
+fi
+
+# 0b. Carried Aero patches (infrastructure/windows7/patches/). Product-code
+#     patches (e.g. 0002 bringup mount hints, 0003 OPFS backend probe) are part
+#     of the host build, so apply them here too — not only in scripts/setup.sh.
+#     Idempotent: skips already-applied. `git apply` also works on a tarball
+#     checkout (no .git inside the Aero tree) — patches are plain file diffs.
 PATCH_DIR="$REPO_ROOT/infrastructure/windows7/patches"
 if compgen -G "$PATCH_DIR/*.patch" > /dev/null; then
   for patch in "$PATCH_DIR"/*.patch; do

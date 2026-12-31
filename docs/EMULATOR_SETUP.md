@@ -142,31 +142,46 @@ recorded verbatim in the repository README under "Verification results".
 
 ## 6. Deploying to Vercel
 
-The repo is Vercel-ready with zero click-configuration:
+The repo is Vercel-ready, but the **Root Directory setting must be the repo
+root** — this is the one setting that breaks deployments:
 
-1. Push to GitHub (submodule included).
+1. Push to GitHub.
 2. In Vercel: **Add New… → Project → Import** the `Cloudex` repo.
-3. Framework preset: **Vite** (auto-detected). Verify:
-   - Root Directory: (repo root)
+3. Configure the project exactly like this:
+   - **Framework Preset: Other** (important — do **not** pick "Vite". This
+     repo is a pnpm monorepo whose Vite app lives in `apps/web`; picking the
+     Vite preset makes Vercel pre-fill **Root Directory: `apps/web`**, which
+     restricts the build workspace to that subdirectory. The build command
+     then runs from `apps/web`, cannot find
+     `./infrastructure/windows7/build/build-emulator.sh`, and fails with
+     `BUILD_UTILS_SPAWN_127` — "No such file or directory".)
+   - **Root Directory: leave empty** (repo root).
    - Build Command: `bash ./infrastructure/windows7/build/build-emulator.sh`
-     (already in `vercel.json`)
-   - Output Directory: `apps/web/dist`
-   - Install Command: leave default (Vercel auto-detects pnpm via
-     `packageManager`); the script also installs what it needs.
+     (already in `vercel.json`).
+   - Output Directory: `apps/web/dist`.
+   - Install Command: leave default (pnpm 11.5 is detected via the root
+     `packageManager` field; the build script also installs what it needs).
+   - Node.js Version: 24.x (also pinned via `engines.node` in the root
+     `package.json`).
 4. Environment variables: add your `VITE_FIREBASE_*` values (from
    `apps/web/.env.example`) if you want authentication.
 5. Deploy. The first build installs Rust (~2 min) and compiles the WASM core
    (~10–20 min on Vercel builders); subsequent builds are faster if you enable
    caching for `~/.cargo` and `infrastructure/windows7/aero/target`.
 
+**Git submodules: Vercel does not initialize them.** The build script handles
+this itself — if `infrastructure/windows7/aero` is empty it runs
+`git submodule update --init --recursive`, and when git metadata is
+unavailable it fetches the exact pinned Aero commit as a tarball from GitHub
+(the pin is drift-checked against the repo gitlink). Nothing Aero is ever
+committed to this repository. If a future pin fails to fetch, note the
+submodule is configured shallow (`shallow = true` in `.gitmodules`); remove
+the `shallow` flag and re-add it.
+
 Vercel's build image includes the C toolchain Node packages expect, and the
 wasm32 target needs no system linker. If the build ever outgrows your plan's
 limits, build locally (`pnpm build`) and deploy the output with
 `vercel deploy apps/web/dist --prebuilt`.
-
-Git submodules: Vercel clones submodules automatically. The submodule is
-configured shallow (`shallow = true` in `.gitmodules`) to keep clones fast; if
-a future pin ever fails to fetch, remove the `shallow` flag and re-add.
 
 ## 7. Legal notes
 
@@ -183,6 +198,7 @@ a future pin ever fails to fetch, remove the `shallow` flag and re-add.
 
 | Symptom | Fix |
 |---|---|
+| Vercel: `BUILD_UTILS_SPAWN_127 … build-emulator.sh: No such file or directory` | the Vercel project's **Root Directory is set to a subdirectory** (typically `apps/web`, pre-filled by the Vite preset) — set it to the repo root / leave it empty and use Framework Preset **Other** (see § 6) |
 | `Start Windows 7` disabled, "emulator not built" | run `pnpm build` (needs Rust; see § 0) |
 | Emulator page: "NOT isolated" warning | the `/emulator.html` and `/win7/**` COOP/COEP headers are missing — check `vercel.json` was deployed, or use `pnpm -C apps/web preview` locally |
 | `wasm-pack not found` | `cargo install wasm-pack`, or run the full `pnpm build` (uses Aero's devDependency copy) |

@@ -103,7 +103,10 @@ for how to reproduce every number.
 
 ## Deployment
 
-Push to GitHub, then import the repo into Vercel — the framework, build
-command, output directory and the scoped COOP/COEP headers are already
-configured via `vercel.json`. Full steps:
+Push to GitHub, then import the repo into Vercel — the build command, output
+directory and the scoped COOP/COEP headers are already configured via
+`vercel.json` (framework auto-detection is deliberately disabled). One
+setting matters: **Root Directory must be the repo root** (leave it empty,
+Framework Preset **Other**) — pointing it at `apps/web` is the known cause of
+`BUILD_UTILS_SPAWN_127`. Full steps:
 [docs/EMULATOR_SETUP.md §6](docs/EMULATOR_SETUP.md#6-deploying-to-vercel).
