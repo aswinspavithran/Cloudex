@@ -135,6 +135,18 @@ if [[ -f "$REPO_ROOT/api/package.json" || -f "$REPO_ROOT/package.json" ]]; then
   (cd "$REPO_ROOT" && ./node_modules/.bin/tsc -p api/tsconfig.json --noEmit) \
     || die "API functions failed typecheck (api/tsconfig.json)"
   log "API functions typecheck: OK"
+  # Deploy-time parity: compile every function with the REAL Vercel builder.
+  # tsc -p can pass while @vercel/node's language service reports errors
+  # (Vercel logs them without failing the deployment) — this makes them fail
+  # the build instead. The DOM lib in api/tsconfig.json is what makes the
+  # fetch globals (Response/RequestInit/FormData) resolve in both compilers.
+  if [[ -d "$REPO_ROOT/node_modules/@vercel/node" ]]; then
+    (cd "$REPO_ROOT" && node scripts/verify_api_functions.mjs >/tmp/cloudex-api-builder.log 2>&1) \
+      || { cat /tmp/cloudex-api-builder.log; die "API functions failed the @vercel/node builder check"; }
+    grep -E "PASS|FAIL|THREW" /tmp/cloudex-api-builder.log || true
+  else
+    log "API builder check skipped (@vercel/node not installed)"
+  fi
 fi
 
 ensure_rust() {

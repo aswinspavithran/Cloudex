@@ -53,3 +53,6 @@ core.*
 *-firebase-adminsdk-*.json
 service-account*.json
 firebase-service-account*.json
+
+# --- API runtime-test compile output ---
+.api-runtime-test/

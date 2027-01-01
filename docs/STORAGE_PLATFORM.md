@@ -132,6 +132,31 @@ shows what the configured scope allows, never a made-up number).
 only). The Storage Manager uses it to tell the user the truth before they
 try anything.
 
+## TypeScript, the Vercel builder, and the DOM lib (important history)
+
+The first deployment of the API functions compiled for `tsc` but logged
+type errors in the Vercel build ("Property 'json' does not exist on type
+'Response'", "Property 'method' does not exist on type 'RequestInit & …'")
+while the deployment stayed **Ready** — @vercel/node's language service
+prints diagnostics without failing the build. Root cause: `@types/node`
+declares the fetch globals via
+`var Response: typeof globalThis extends { onmessage: any; Response: infer T } ? T : typeof import('undici-types').Response`
+— the DOM-lib-present branch is the designed one, and the builder's
+language service fails to resolve the undici fallback through the pnpm
+symlink, leaving the globals empty. The fix (in `api/tsconfig.json`) adds
+`"lib": ["ES2022", "DOM"]` — the DOM declarations ARE the standard WHATWG
+fetch types Node implements — and two permanent gates now run in the
+production build:
+
+- `scripts/verify_api_functions.mjs` — compiles every `api/**.ts` with the
+  real @vercel/node builder (deploy-time parity; fails the build on any
+  diagnostic),
+- `scripts/test_api_runtime.mjs` — executes the compiled handlers and
+  asserts the auth/error contract (401 without a session, webhook secret
+  rejection, honest 503 setup responses without provider credentials).
+
+Run both any time with `pnpm verify:api` and `pnpm test:api`.
+
 ## What is (and is not) claimed
 
 - Local storage (Cloudex Shared, the Windows 7 shared disk): fully

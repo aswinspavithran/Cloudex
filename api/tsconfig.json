@@ -3,19 +3,23 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": [
-      "ES2022"
-    ],
-    "types": [
-      "node"
-    ],
+    // DOM lib: the standard WHATWG fetch types (Response, RequestInit,
+    // FormData, Blob). Node's fetch implements the same API, and
+    // @types/node's global declarations are DESIGNED to delegate to the DOM
+    // declarations when the DOM lib is present
+    // (`var Response: typeof globalThis extends { onmessage: any; Response: infer T } ? T : …`).
+    // Without DOM, plain `tsc -p` resolves the undici fallback — but the
+    // @vercel/node builder's language service does not, leaving
+    // Response/RequestInit declared-but-empty ("Property 'json' does not
+    // exist on type 'Response'") in deployment build logs. Both compilers
+    // agree with DOM present; scripts/verify_api_functions.mjs enforces it.
+    "lib": ["ES2022", "DOM"],
+    "types": ["node"],
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": [
-    "**/*.ts"
-  ]
+  "include": ["**/*.ts"]
 }

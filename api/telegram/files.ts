@@ -15,6 +15,7 @@
  * DELETE ?id=               delete metadata + best-effort delete the Telegram
  *                           message (bots can only delete messages < 48 h old)
  */
+import type { DocumentData, QueryDocumentSnapshot } from "firebase-admin/firestore";
 import { db, requireUid } from "../_lib/firebase";
 import { deleteMessage, getDownloadUrl, sendDocument } from "../_lib/telegram";
 import {
@@ -119,10 +120,14 @@ export default route(async (req: FnRequest, res: FnResponse): Promise<void> => {
 
     const path = safePath(query.path);
     const snap = await collection.where("path", "==", path).get();
-    const files = snap.docs
+    // Explicit snapshot typing: the function bundler's language service does
+    // not always infer the callback parameter from snap.docs the way a full
+    // `tsc -p` program does.
+    const docs: QueryDocumentSnapshot<DocumentData>[] = snap.docs;
+    const files = docs
       .filter((d) => (d.data() as VaultDoc).kind === "file")
       .map((d) => toMeta(uid, d.id, d.data() as VaultDoc));
-    const dirs = snap.docs
+    const dirs = docs
       .filter((d) => (d.data() as VaultDoc).kind === "dir")
       .map((d) => toMeta(uid, d.id, d.data() as VaultDoc));
     json(res, 200, { files: [...dirs, ...files] });
