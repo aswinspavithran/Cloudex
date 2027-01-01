@@ -104,6 +104,10 @@ export function BootCenterPage(): JSX.Element {
   }, [uid, user]);
 
   const refresh = useCallback(async () => {
+    // Wait for the account: while Firebase auth is still restoring the
+    // session, uid would be "local" and the legacy-record migration would
+    // adopt it under the wrong account.
+    if (configured && !ready) return;
     // Account profile (best-effort: works even before Firestore is created —
     // the error is swallowed, auth and local storage never depend on it).
     if (user) {
@@ -129,7 +133,7 @@ export function BootCenterPage(): JSX.Element {
     } else {
       setDiskMissing(false);
     }
-  }, [uid]);
+  }, [uid, user, ready, configured]);
 
   useEffect(() => {
     void refresh();

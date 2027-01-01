@@ -44,7 +44,7 @@ const DISK_SIZE_PRESETS_MIB = [16384, 32768, 65536, 131072];
 type Step = "upload" | "options" | "working" | "session";
 
 export function Win7SetupPage(): JSX.Element {
-  const { user } = useAuth();
+  const { user, ready, configured } = useAuth();
   const uid = uidOf(user);
 
   const [settings] = useState<Windows7Settings>(() => loadSettings());
@@ -62,13 +62,17 @@ export function Win7SetupPage(): JSX.Element {
   const fileInput = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    // Wait for the account: while Firebase auth is still restoring the
+    // session, uid would be "local" and the legacy-record migration would
+    // adopt it under the wrong account.
+    if (configured && !ready) return;
     applyTheme(loadSession(uid).theme);
     const rec = loadInstallRecord(uid);
     setRecord(rec);
     setStep(rec ? "session" : "upload");
     if (!rec) markSetupStarted(uid);
     void Promise.resolve(isEmulatorBuildPresent()).then(setEmulatorAvailable);
-  }, [uid]);
+  }, [uid, ready, configured]);
 
   useEffect(() => {
     if (!record) return;

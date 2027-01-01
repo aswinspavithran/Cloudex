@@ -55,16 +55,20 @@ export function InstallWizard({
   settings: Windows7Settings;
   emulatorAvailable: boolean | null;
 }): JSX.Element {
-  const { user } = useAuth();
+  const { user, ready, configured } = useAuth();
   const uid = uidOf(user);
   const [record, setRecord] = useState<Windows7InstallRecord | null>(null);
   const [step, setStep] = useState<WizardStep>("pick-iso");
 
   useEffect(() => {
+    // Load only once the account is known: while Firebase auth is still
+    // restoring the session, uid would be "local" and the legacy-record
+    // migration would adopt it under the wrong account.
+    if (configured && !ready) return;
     const rec = loadInstallRecord(uid);
     setRecord(rec);
     setStep(rec ? "session" : "pick-iso");
-  }, [uid]);
+  }, [uid, ready, configured]);
   const [isoFile, setIsoFile] = useState<File | null>(null);
   const [isoReport, setIsoReport] = useState<IsoValidationReport | null>(null);
   const [diskName, setDiskName] = useState("win7");
