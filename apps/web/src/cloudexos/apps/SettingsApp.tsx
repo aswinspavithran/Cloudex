@@ -18,23 +18,15 @@ import {
   loadLastUsedOs,
   saveDefaultOs,
 } from "../prefs";
-import { WALLPAPERS, type ThemeName } from "../session";
+import { WALLPAPERS } from "../session";
+import { setTaskbarAlign, setTheme, setWallpaper, useDesktopSettings } from "../desktopSettings";
+import { launchApp } from "../shellApi";
+import type { AppProps } from "../shellApi";
 
-export function SettingsApp({
-  uid,
-  theme,
-  wallpaper,
-  onTheme,
-  onWallpaper,
-  onOpenStorage,
-}: {
-  uid: string;
-  theme: ThemeName;
-  wallpaper: string;
-  onTheme: (theme: ThemeName) => void;
-  onWallpaper: (wallpaper: string) => void;
-  onOpenStorage: () => void;
-}): JSX.Element {
+export function SettingsApp({ uid }: AppProps): JSX.Element {
+  const settings = useDesktopSettings();
+  const theme = settings.theme;
+  const wallpaper = settings.wallpaper;
   const { configured, user } = useAuth();
   const [defaultOs, setDefaultOs] = useState<DefaultOsPref>("boot-center");
   const [quota, setQuota] = useState<{ usage: number; quota: number } | null>(null);
@@ -60,14 +52,14 @@ export function SettingsApp({
             <button
               type="button"
               className={theme === "light" ? "active" : ""}
-              onClick={() => onTheme("light")}
+              onClick={() => setTheme("light")}
             >
               Light
             </button>
             <button
               type="button"
               className={theme === "dark" ? "active" : ""}
-              onClick={() => onTheme("dark")}
+              onClick={() => setTheme("dark")}
             >
               Dark
             </button>
@@ -81,7 +73,7 @@ export function SettingsApp({
                 key={w}
                 type="button"
                 className={`wallpaper-chip wallpaper-${w} ${wallpaper === w ? "active" : ""}`}
-                onClick={() => onWallpaper(w)}
+                onClick={() => setWallpaper(w)}
                 title={w}
               />
             ))}
@@ -90,11 +82,36 @@ export function SettingsApp({
       </section>
 
       <section className="settings-section">
+        <h3>Taskbar</h3>
+        <div className="settings-row">
+          <span>Alignment</span>
+          <div className="segmented">
+            <button
+              type="button"
+              className={settings.taskbarAlign === "center" ? "active" : ""}
+              onClick={() => setTaskbarAlign("center")}
+            >
+              Centre
+            </button>
+            <button
+              type="button"
+              className={settings.taskbarAlign === "left" ? "active" : ""}
+              onClick={() => setTaskbarAlign("left")}
+            >
+              Left
+            </button>
+          </div>
+        </div>
+        <p className="muted small">
+          Choose whether taskbar apps sit in the middle (Windows 11 style) or on the left.
+        </p>
+      </section>
+      <section className="settings-section">
         <h3>Storage</h3>
         <p className="muted small">
           Local storage, Telegram Vault, Google Drive, backups and transfer history.
         </p>
-        <button className="btn btn-sm" type="button" onClick={onOpenStorage}>
+        <button className="btn btn-sm" type="button" onClick={() => launchApp("storage")}>
           Open Storage Manager
         </button>
       </section>

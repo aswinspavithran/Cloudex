@@ -1,138 +1,80 @@
 /**
- * NotepadApp — plain-text editor for files in Cloudex Shared.
+ * Cloudex Notes — plain-text notes with autosave.
  *
- * Opens a file path handed over by the File Manager (or restored from the
- * session), edits in memory, and saves back into the per-account shared
- * store — which is the same file Windows 7 sees on its shared disk after
- * the next launch.
+ * Reads and writes real files in Cloudex Shared storage through the system
+ * open/save dialogs, with a shared document session (autosave, Save As,
+ * dirty tracking) and word count.
  */
-import { useCallback, useEffect, useState } from "react";
-import { joinPath, readSharedTextFile, validSharedName, writeSharedFile } from "../../shared/storage/sharedStore";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { AppProps } from "../shellApi";
+import { useDocSession } from "../docSession";
+import { notify } from "../notifications";
 
-export function NotepadApp({
-  uid,
-  path,
-  onPathChange,
-}: {
-  uid: string;
-  path: string | null;
-  onPathChange: (path: string | null) => void;
-}): JSX.Element {
+export function NotepadApp({ uid, openPath }: AppProps): JSX.Element {
   const [text, setText] = useState("");
-  const [loadedPath, setLoadedPath] = useState<string | null>(null);
-  const [dirty, setDirty] = useState(false);
-  const [status, setStatus] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [newName, setNewName] = useState("notes.txt");
+  const [status, setStatus] = useState("Ready");
+  const [ext, setExt] = useState("txt");
+  const areaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Load the requested file (once per path change). A path equal to the one
-  // already loaded (e.g. the prop catching up after our own save) is skipped,
-  // so the save status message survives.
-  useEffect(() => {
-    if (!path || path === loadedPath) return;
-    let alive = true;
-    setError(null);
-    readSharedTextFile(uid, path)
-      .then((content) => {
-        if (!alive) return;
-        setText(content);
-        setLoadedPath(path);
-        setDirty(false);
-        setStatus(null);
-      })
-      .catch((err) => {
-        if (!alive) return;
-        setError(err instanceof Error ? err.message : String(err));
-        setText("");
-        setLoadedPath(path);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [uid, path, loadedPath]);
+  const serialize = useCallback(async (): Promise<string> => text, [text]);
+  const doc = useDocSession({ uid, exts: ["txt", "md"], appName: "Cloudex Notes", getData: serialize, defaultExt: () => ext });
 
-  const save = useCallback(
-    async (asPath?: string) => {
-      const target = asPath ?? loadedPath;
-      if (!target) return;
+  const loadFrom = useCallback(
+    async (path: string) => {
       try {
-        await writeSharedFile(uid, target, new TextEncoder().encode(text));
-        setDirty(false);
-        setLoadedPath(target);
-        onPathChange(target);
-        setStatus(`Saved ${target.split("/").pop()} — visible in Windows 7 after your next launch.`);
-        setError(null);
+        const bytes = await doc.openPath(path);
+        if (bytes === null) return;
+        setText(new TextDecoder().decode(bytes));
+        setExt(path.endsWith(".md") ? "md" : "txt");
+        setStatus(`Opened ${path.split("/").pop()}`);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        notify("Cloudex Notes", `Could not open ${path}: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [uid, loadedPath, text, onPathChange],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [uid],
   );
 
-  const createNew = async () => {
-    const name = newName.trim();
-    if (!validSharedName(name)) {
-      setError("Pick a file name with no / \\ : * ? \" < > | characters.");
-      return;
-    }
-    const target = joinPath("Documents", name);
-    try {
-      await writeSharedFile(uid, target, new TextEncoder().encode(text));
-      setDirty(false);
-      setLoadedPath(target);
-      onPathChange(target);
-      setStatus(`Saved as ${target}`);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
+  useEffect(() => {
+    if (openPath) void loadFrom(openPath);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openPath]);
+
+  const words = text.split(/\s+/).filter(Boolean).length;
 
   return (
     <div className="notepad">
-      <div className="notepad-toolbar">
-        {loadedPath ? (
-          <span className="notepad-file mono xsmall" title={loadedPath}>
-            {loadedPath} {dirty ? "•" : ""}
-          </span>
-        ) : (
-          <span className="notepad-file muted xsmall">Untitled</span>
-        )}
-        <span className="spacer" />
-        <label className="notepad-new xsmall">
-          <input
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-            aria-label="New file name"
-          />
-        </label>
-        <button className="btn btn-sm" type="button" onClick={() => void createNew()}>
-          Save as
-        </button>
-        <button className="btn btn-sm btn-primary" type="button" onClick={() => void save()} disabled={!loadedPath}>
-          Save
-        </button>
+      <div className="writer-toolbar" role="toolbar" aria-label="Notes commands">
+        <button className="btn btn-sm" type="button" onClick={async () => {
+          const bytes = await doc.pickOpen();
+          if (bytes) {
+            setText(new TextDecoder().decode(bytes));
+            setExt(doc.path?.endsWith(".md") ? "md" : "txt");
+            setStatus(`Opened ${doc.path?.split("/").pop() ?? ""}`);
+          }
+        }}>Open</button>
+        <button className="btn btn-sm" type="button" onClick={() => void doc.save()} disabled={doc.saving}>{doc.saving ? "Saving…" : "Save"}</button>
+        <button className="btn btn-sm" type="button" onClick={() => void doc.saveAs()}>Save as</button>
+        <select value={ext} onChange={(e) => setExt(e.target.value)} aria-label="Save format">
+          <option value="txt">Plain text (.txt)</option>
+          <option value="md">Markdown (.md)</option>
+        </select>
       </div>
-      {error ? (
-        <div className="alert alert-error xsmall" role="alert">{error}</div>
-      ) : null}
-      {status ? (
-        <div className="alert alert-info xsmall" role="status">{status}</div>
-      ) : null}
       <textarea
+        ref={areaRef}
         className="notepad-area"
         value={text}
-        onChange={(e) => {
-          setText(e.target.value);
-          setDirty(true);
-        }}
-        spellCheck={false}
-        placeholder={
-          loadedPath ? "" : "Type notes, then use “Save as” to keep them in Cloudex Shared…"
-        }
+        spellCheck
+        aria-label="Notes text"
+        onChange={(e) => { setText(e.target.value); doc.modify(); }}
+        placeholder="Write a note — files save into Cloudex Shared storage."
       />
-      <footer className="notepad-foot muted xsmall">
-        Files are saved to Cloudex Shared — the same folder you see inside Windows 7.
+      <footer className="writer-status">
+        <span className="muted small">{doc.path ?? "Unsaved note"}</span>
+        <span className="muted small">{doc.dirty ? "Modified — autosaving" : doc.lastSavedAt ? "Saved" : ""}</span>
+        <span className="spacer" />
+        <span className="muted small">{words} words · {text.length} chars</span>
+        <span className="muted small">{status}</span>
       </footer>
     </div>
   );

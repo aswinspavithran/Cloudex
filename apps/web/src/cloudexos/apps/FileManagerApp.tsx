@@ -13,6 +13,12 @@ import { formatStorageBytes } from "../../storage/types";
 import { type FileMeta, type ProviderId } from "../../storage/types";
 import { createRegistry, searchListing, sortFiles, type SortKey } from "../../storage/registry";
 import { transferFile } from "../../storage/transferEngine";
+import type { AppProps } from "../shellApi";
+import { openFile } from "../shellApi";
+import { appsForName, defaultAppForName } from "../fileFormats";
+import { appName } from "../appRegistry";
+import { createSharedFolder, deleteSharedEntry, renameSharedEntry } from "../../shared/storage/sharedStore";
+import { notify } from "../notifications";
 
 interface ProviderUi {
   id: ProviderId;
@@ -22,13 +28,7 @@ interface ProviderUi {
   detail: string;
 }
 
-export function FileManagerApp({
-  uid,
-  onOpenText,
-}: {
-  uid: string;
-  onOpenText: (path: string) => void;
-}): JSX.Element {
+export function FileManagerApp({ uid, openPath }: AppProps): JSX.Element {
   const registry = useMemo(() => createRegistry(uid), [uid]);
   const [providers, setProviders] = useState<ProviderUi[]>([
     { id: "local", label: "Cloudex Shared", icon: "💾", connected: true, detail: "this device" },
@@ -43,6 +43,8 @@ export function FileManagerApp({
   const [ascending, setAscending] = useState(true);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; entry: FileMeta } | null>(null);
+  const [props, setProps] = useState<FileMeta | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -102,6 +104,21 @@ export function FileManagerApp({
     void refresh();
   }, [refresh]);
 
+  // Launched with a path: folders (trailing /) are navigated into; files
+  // open in their parent folder with the file highlighted.
+  useEffect(() => {
+    if (!openPath) return;
+    if (openPath.endsWith("/")) {
+      const folder = openPath.replace(/\/+$/, "");
+      if (folder !== cwd) setCwd(folder);
+      return;
+    }
+    const dir = openPath.includes("/") ? openPath.slice(0, openPath.lastIndexOf("/")) : "";
+    if (dir !== cwd) setCwd(dir);
+    setSelected(new Set([openPath]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openPath]);
+
   const crumbs = cwd ? cwd.split("/") : [];
   const providerConnected = (id: ProviderId) => id === "local" || providers.find((p) => p.id === id)?.connected === true;
 
@@ -109,8 +126,9 @@ export function FileManagerApp({
     if (entry.kind === "dir") {
       setCwd(entry.path);
       setQuery("");
-    } else if (entry.provider === "local" && /\.(txt|md|json|csv|log|xml|html|css|js|ts)$/i.test(entry.name)) {
-      onOpenText(entry.path);
+    } else if (entry.provider === "local") {
+      // File association: the format registry picks the default app.
+      openFile(entry.path);
     } else {
       void download([entry]);
     }
@@ -425,6 +443,11 @@ export function FileManagerApp({
                 className={`fileman-entry ${view === "grid" ? "tile" : ""} ${selected.has(entry.path) ? "sel" : ""}`}
                 role="listitem"
                 onDoubleClick={() => open(entry)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setSelected(new Set([entry.path]));
+                  setCtxMenu({ x: e.clientX, y: e.clientY, entry });
+                }}
               >
                 <label className="fileman-check">
                   <input
@@ -461,6 +484,121 @@ export function FileManagerApp({
           with their provider until you copy them into Cloudex Shared.
         </footer>
       </div>
+
+      {ctxMenu ? (
+        <div
+          className="ctxmenu-backdrop"
+          onPointerDown={() => setCtxMenu(null)}
+          onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null); }}
+        >
+          <div
+            className="ctxmenu panel"
+            style={{ left: Math.min(ctxMenu.x, window.innerWidth - 260), top: ctxMenu.y }}
+            role="menu"
+            aria-label="File actions"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => { open(ctxMenu.entry); setCtxMenu(null); }}>Open</button>
+            {ctxMenu.entry.provider === "local" && ctxMenu.entry.kind === "file" && appsForName(ctxMenu.entry.name).length > 1 ? (
+              <>
+                <div className="ctxmenu-sep" />
+                {appsForName(ctxMenu.entry.name).map((a) => (
+                  <button key={a} className="ctxmenu-item" type="button" role="menuitem" onClick={() => { openFile(ctxMenu.entry.path, a); setCtxMenu(null); }}>
+                    Open with {appName(a)}
+                  </button>
+                ))}
+              </>
+            ) : null}
+            <div className="ctxmenu-sep" />
+            <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => { void download([ctxMenu.entry]); setCtxMenu(null); }}>Download</button>
+            {ctxMenu.entry.provider === "local" ? (
+              <>
+                <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => {
+                  const name = window.prompt("New name", ctxMenu.entry.name);
+                  if (name && name !== ctxMenu.entry.name) {
+                    void (async () => {
+                      try {
+                        const parent = ctxMenu.entry.path.includes("/") ? ctxMenu.entry.path.slice(0, ctxMenu.entry.path.lastIndexOf("/")) : "";
+                        await renameSharedEntry(uid, ctxMenu.entry.path, `${parent ? `${parent}/` : ""}${name}`);
+                        setCtxMenu(null);
+                        void refresh();
+                        notify("File Explorer", `Renamed to ${name}`);
+                      } catch (err) {
+                        notify("File Explorer", `${err instanceof Error ? err.message : String(err)}`);
+                      }
+                    })();
+                  } else setCtxMenu(null);
+                }}>Rename</button>
+                <button className="ctxmenu-item danger" type="button" role="menuitem" onClick={() => {
+                  const entry = ctxMenu.entry;
+                  setCtxMenu(null);
+                  const insideBin = entry.path.startsWith("Recycle Bin/");
+                  const message = insideBin
+                    ? `Permanently delete ${entry.name} from the Recycle Bin?`
+                    : entry.kind === "dir"
+                      ? `Permanently delete folder ${entry.name} and everything in it? (Folders are not recycled.)`
+                      : `Move ${entry.name} to the Recycle Bin?`;
+                  if (!window.confirm(message)) return;
+                  void (async () => {
+                    try {
+                      if (!insideBin && entry.kind === "file") {
+                        // Files move to the Recycle Bin folder instead of being deleted.
+                        const { readSharedFile, writeSharedFile } = await import("../../shared/storage/sharedStore");
+                        const bytes = await readSharedFile(uid, entry.path);
+                        let target = `Recycle Bin/${entry.name}`;
+                        let suffix = 2;
+                        while (true) {
+                          const existing = await readSharedFile(uid, target).catch(() => null);
+                          if (existing === null) break;
+                          target = `Recycle Bin/${entry.name.replace(/(\.[^.]+)$/, ` (${suffix})$1`)}`;
+                          suffix++;
+                        }
+                        await createSharedFolder(uid, "Recycle Bin").catch(() => undefined);
+                        await writeSharedFile(uid, target, bytes);
+                        await deleteSharedEntry(uid, entry.path);
+                        notify("File Explorer", `${entry.name} moved to the Recycle Bin`);
+                      } else {
+                        await deleteSharedEntry(uid, entry.path);
+                        notify("File Explorer", `Deleted ${entry.name}`);
+                      }
+                      setSelected(new Set());
+                      void refresh();
+                    } catch (err) {
+                      notify("File Explorer", `${err instanceof Error ? err.message : String(err)}`);
+                    }
+                  })();
+                }}>Delete</button>
+                <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => { setProps(ctxMenu.entry); setCtxMenu(null); }}>Properties</button>
+              </>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {props ? (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Properties" onPointerDown={(e) => { if (e.target === e.currentTarget) setProps(null); }}>
+          <div className="modal panel properties">
+            <h3>{props.name}</h3>
+            <dl>
+              <dt>Type</dt>
+              <dd>{props.kind === "dir" ? "Folder" : props.name.replace(/^.*\./, "").toUpperCase() + " file"}</dd>
+              <dt>Location</dt>
+              <dd>{props.provider === "local" ? `Cloudex Shared/${props.path}` : props.provider}</dd>
+              <dt>Size</dt>
+              <dd>{props.kind === "dir" ? "—" : `${props.sizeBytes} bytes (${(props.sizeBytes / 1024).toFixed(1)} KB)`}</dd>
+              {props.kind === "file" && props.provider === "local" ? (
+                <>
+                  <dt>Opens with</dt>
+                  <dd>{appName(defaultAppForName(props.name))}</dd>
+                </>
+              ) : null}
+            </dl>
+            <div className="form-actions">
+              <button className="btn" type="button" onClick={() => setProps(null)}>Close</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {picker ? (
         <TransferPicker
