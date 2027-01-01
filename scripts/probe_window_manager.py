@@ -52,12 +52,28 @@ def stable_box(page, label: str) -> dict:
 
 
 def signup(page, email: str, password: str) -> None:
-    page.goto(f"{BASE}/login", wait_until="load")
-    page.get_by_role("button", name="Need an account?").click()
-    page.locator("input[type=email]").fill(email)
-    page.locator("input[type=password]").fill(password)
-    page.get_by_role("button", name="Create account").click()
-    page.wait_for_url("**/boot-center", timeout=20_000)
+    """Sign up, tolerating Firebase latency: retry, then fall back to sign-in."""
+    for attempt in range(3):
+        use_email = email if attempt == 0 else email.replace("@", f"-{attempt}@")
+        try:
+            page.goto(f"{BASE}/login", wait_until="load")
+            page.get_by_role("button", name="Need an account?").click()
+            page.locator("input[type=email]").fill(use_email)
+            page.locator("input[type=password]").fill(password)
+            page.get_by_role("button", name="Create account").click()
+            page.wait_for_url("**/boot-center", timeout=30_000)
+            return
+        except Exception:
+            try:
+                page.goto(f"{BASE}/login", wait_until="load")
+                page.locator("input[type=email]").fill(use_email)
+                page.locator("input[type=password]").fill(password)
+                page.get_by_role("button", name=re.compile("^Sign in$")).click()
+                page.wait_for_url("**/boot-center", timeout=25_000)
+                return
+            except Exception:
+                continue
+    raise RuntimeError("Could not sign up or sign in after retries")
 
 
 with sync_playwright() as p:
@@ -71,38 +87,44 @@ with sync_playwright() as p:
     page.goto(f"{BASE}/os", wait_until="load")
     page.wait_for_selector(".taskbar", timeout=20_000)
 
-    # 1. Open two apps.
-    page.locator(".desktop-icon", has_text="Notepad").dblclick()
-    page.wait_for_selector(".window[aria-label='Notepad'] .notepad-area", timeout=15_000)
-    page.locator(".desktop-icon", has_text="Browser").dblclick()
-    page.wait_for_selector(".window[aria-label='Browser'] .browser-frame", timeout=15_000)
+    # 1. Open two apps (drag the first aside so icons stay clickable).
+    page.locator(".desktop-icon", has_text="Notes").dblclick()
+    page.wait_for_selector(".window[aria-label^='Notes'] .notepad-area", timeout=15_000)
+    notes_title = page.locator(".window[aria-label^='Notes'] .window-title-text")
+    notes_title.hover()
+    page.mouse.down()
+    page.mouse.move(700, 200, steps=6)
+    page.mouse.up()
+    page.wait_for_timeout(300)
+    page.locator(".desktop-icon", has_text="Cloudex Browser").dblclick()
+    page.wait_for_selector(".window[aria-label='Cloudex Browser'] .browser-frame", timeout=15_000)
     check("two app windows open independently", page.locator(".window").count() == 2)
 
     # 2. Minimize → hidden but state retained; taskbar click restores.
-    page.locator(".window[aria-label='Notepad'] button[aria-label='Minimize']").click()
+    page.locator(".window[aria-label^='Notes'] button[aria-label='Minimize']").click()
     page.wait_for_timeout(250)
     check(
         "minimize hides the window",
-        page.locator(".window[aria-label='Notepad']").first.is_hidden() if page.locator(".window[aria-label='Notepad']").count() else True,
+        page.locator(".window[aria-label^='Notes']").first.is_hidden() if page.locator(".window[aria-label^='Notes']").count() else True,
     )
-    check("minimized app keeps a taskbar entry (running state)", page.locator(".taskbar-app", has_text="Notepad").count() == 1)
-    page.locator(".taskbar-app", has_text="Notepad").click()
-    page.wait_for_selector(".window[aria-label='Notepad'] .notepad-area", timeout=10_000)
+    check("minimized app keeps a taskbar entry (running state)", page.locator(".taskbar-app[title='Notes']").count() == 1)
+    page.locator(".taskbar-app[title='Notes']").click()
+    page.wait_for_selector(".window[aria-label^='Notes'] .notepad-area", timeout=10_000)
     check("taskbar click restores the minimized window", True)
     check(
         "taskbar shows an active indicator for the focused window",
-        "active" in (page.locator(".taskbar-app", has_text="Notepad").first.get_attribute("class") or ""),
+        "active" in (page.locator(".taskbar-app[title='Notes']").first.get_attribute("class") or ""),
     )
 
     # 3. Maximize → full working area; restore → previous geometry.
-    before = stable_box(page, "Notepad")
-    page.locator(".window[aria-label='Notepad'] button[aria-label='Maximize']").click()
+    before = stable_box(page, "Notes")
+    page.locator(".window[aria-label^='Notes'] button[aria-label='Maximize']").click()
     page.wait_for_timeout(350)
-    maxed = box(page, "Notepad")
+    maxed = box(page, "Notes")
     check("maximize fills the desktop working area", abs(maxed["w"] - 1280) < 6 and maxed["h"] > 700, str(maxed))
-    page.locator(".window[aria-label='Notepad'] button[aria-label='Restore']").click()
+    page.locator(".window[aria-label^='Notes'] button[aria-label='Restore']").click()
     page.wait_for_timeout(350)
-    restored = box(page, "Notepad")
+    restored = box(page, "Notes")
     check(
         "restore returns the previous dimensions",
         abs(restored["w"] - before["w"]) < 4 and abs(restored["h"] - before["h"]) < 4,
@@ -110,77 +132,77 @@ with sync_playwright() as p:
     )
 
     # 4. Double-click title bar toggles maximize; double-click again restores.
-    page.locator(".window[aria-label='Notepad'] .window-title-text").dblclick()
+    page.locator(".window[aria-label^='Notes'] .window-title-text").dblclick()
     page.wait_for_timeout(350)
-    check("double-click title bar maximizes", box(page, "Notepad")["w"] > 1200)
-    page.locator(".window[aria-label='Notepad'] .window-title-text").dblclick()
+    check("double-click title bar maximizes", box(page, "Notes")["w"] > 1200)
+    page.locator(".window[aria-label^='Notes'] .window-title-text").dblclick()
     page.wait_for_timeout(350)
-    check("double-click again restores", abs(box(page, "Notepad")["w"] - before["w"]) < 4)
+    check("double-click again restores", abs(box(page, "Notes")["w"] - before["w"]) < 4)
 
     # 5. Keyboard: Win+Left snap → half width; Win+Up maximize; Win+Down restore.
-    page.locator(".window[aria-label='Notepad']").click()
+    page.locator(".window[aria-label^='Notes']").click()
     page.keyboard.press("Meta+ArrowLeft")
     page.wait_for_timeout(350)
-    check("Win+Left snaps to half the desktop", abs(box(page, "Notepad")["w"] - 640) < 8, str(box(page, "Notepad")["w"]))
+    check("Win+Left snaps to half the desktop", abs(box(page, "Notes")["w"] - 640) < 8, str(box(page, "Notes")["w"]))
     page.keyboard.press("Meta+ArrowUp")
     page.wait_for_timeout(350)
-    check("Win+Up maximizes the snapped window", box(page, "Notepad")["w"] > 1200)
+    check("Win+Up maximizes the snapped window", box(page, "Notes")["w"] > 1200)
 
     # 6. Dragging a maximized window restores it under the pointer.
-    title = page.locator(".window[aria-label='Notepad'] .window-title-text")
+    title = page.locator(".window[aria-label^='Notes'] .window-title-text")
     title.hover()
     page.mouse.down()
     page.mouse.move(640, 400, steps=8)
     page.mouse.move(700, 430, steps=4)
     page.mouse.up()
-    after_drag = box(page, "Notepad")
+    after_drag = box(page, "Notes")
     check("dragging a maximized window restores and follows the pointer", after_drag["w"] < 1200 and after_drag["x"] > 300, str(after_drag))
 
     # 7. Edge resize (east handle) changes width.
-    r = box(page, "Notepad")
-    handle = page.locator(".window[aria-label='Notepad'] .window-resize-handle[data-dir='e']")
+    r = box(page, "Notes")
+    handle = page.locator(".window[aria-label^='Notes'] .window-resize-handle[data-dir='e']")
     handle.hover()
     page.mouse.down()
     page.mouse.move(r["x"] + r["w"] + 120, r["y"] + r["h"] / 2, steps=6)
     page.mouse.up()
-    r2 = box(page, "Notepad")
+    r2 = box(page, "Notes")
     check("east edge resize widens the window", r2["w"] - r["w"] > 80, f"{r['w']} → {r2['w']}")
 
     # 8. Title-bar drag keeps the window fully on screen.
-    title2 = page.locator(".window[aria-label='Notepad'] .window-title-text")
+    title2 = page.locator(".window[aria-label^='Notes'] .window-title-text")
     title2.hover()
     page.mouse.down()
     page.mouse.move(-400, -300, steps=8)
     page.mouse.move(-900, -600, steps=6)
     page.mouse.up()
-    r3 = box(page, "Notepad")
+    r3 = box(page, "Notes")
     check("window cannot be dragged off-screen", r3["x"] > -r3["w"] + 90 and r3["y"] >= 0, str(r3))
 
     # 9. Alt+Tab cycles focus between windows.
-    browser_btn = page.locator(".taskbar-app", has_text="Browser")
+    browser_btn = page.locator(".taskbar-app[title='Cloudex Browser']")
     browser_btn.click()
     page.wait_for_timeout(200)
     check("Browser window is the active taskbar entry", "active" in (browser_btn.first.get_attribute("class") or ""))
     page.keyboard.press("Alt+Tab")
     page.wait_for_timeout(200)
-    notepad_btn = page.locator(".taskbar-app", has_text="Notepad")
+    notepad_btn = page.locator(".taskbar-app[title='Notes']")
     check("Alt+Tab moves focus to the other window", "active" in (notepad_btn.first.get_attribute("class") or ""))
 
     # 10. Close (button) and Alt+F4 (focused window).
-    page.locator(".window[aria-label='Notepad'] button[aria-label='Close']").click()
+    page.locator(".window[aria-label^='Notes'] button[aria-label='Close']").click()
     page.wait_for_timeout(250)
-    check("close button removes the window", page.locator(".window[aria-label='Notepad']").count() == 0)
-    check("closing one window leaves the other open", page.locator(".window[aria-label='Browser']").count() == 1)
+    check("close button removes the window", page.locator(".window[aria-label^='Notes']").count() == 0)
+    check("closing one window leaves the other open", page.locator(".window[aria-label='Cloudex Browser']").count() == 1)
     # Click window chrome (not the iframe content — keys typed inside a
     # cross-origin iframe belong to the iframe, as in every web desktop).
-    page.locator(".window[aria-label='Browser'] .window-title").click()
+    page.locator(".window[aria-label='Cloudex Browser'] .window-title").click()
     page.keyboard.press("Alt+F4")
     page.wait_for_timeout(250)
     check("Alt+F4 closes the focused window", page.locator(".window").count() == 0)
 
     # 11. Windows persist across a desktop reload (session restore).
-    page.locator(".desktop-icon", has_text="Notepad").dblclick()
-    page.wait_for_selector(".window[aria-label='Notepad']", timeout=15_000)
+    page.locator(".desktop-icon", has_text="Notes").dblclick()
+    page.wait_for_selector(".window[aria-label^='Notes']", timeout=15_000)
     page.reload(wait_until="load")
     page.wait_for_selector(".taskbar", timeout=15_000)
     page.wait_for_timeout(1200)

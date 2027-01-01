@@ -42,12 +42,29 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def signup(page, email: str, password: str) -> None:
-    page.goto(f"{BASE}/login", wait_until="networkidle")
-    page.get_by_role("button", name="Need an account?").click()
-    page.locator("input[type=email]").fill(email)
-    page.locator("input[type=password]").fill(password)
-    page.get_by_role("button", name="Create account").click()
-    page.wait_for_url("**/boot-center", timeout=20_000)
+    """Sign up, tolerating Firebase latency: retry, then fall back to sign-in."""
+    for attempt in range(3):
+        use_email = email if attempt == 0 else email.replace("@", f"-{attempt}@")
+        try:
+            page.goto(f"{BASE}/login", wait_until="load")
+            page.get_by_role("button", name="Need an account?").click()
+            page.locator("input[type=email]").fill(use_email)
+            page.locator("input[type=password]").fill(password)
+            page.get_by_role("button", name="Create account").click()
+            page.wait_for_url("**/boot-center", timeout=30_000)
+            return
+        except Exception:
+            # The account may exist from a slow first attempt — sign in instead.
+            try:
+                page.goto(f"{BASE}/login", wait_until="load")
+                page.locator("input[type=email]").fill(use_email)
+                page.locator("input[type=password]").fill(password)
+                page.get_by_role("button", name=re.compile("^Sign in$")).click()
+                page.wait_for_url("**/boot-center", timeout=25_000)
+                return
+            except Exception:
+                continue
+    raise RuntimeError("Could not sign up or sign in after retries")
 
 
 def signout(page) -> None:
@@ -56,6 +73,21 @@ def signout(page) -> None:
     # The Boot Center re-renders into its signed-out gate (no forced navigation).
     page.wait_for_selector("text=You need to sign in", timeout=20_000)
     time.sleep(0.5)
+
+
+def close_windows(page) -> None:
+    """Close every open app window so desktop icons are clickable again."""
+    try:
+        # Session restore is async after a reload — let the windows come back
+        # first, otherwise we sweep too early and a late window still blocks.
+        page.wait_for_selector(".window", timeout=5000)
+    except Exception:
+        return  # nothing was restored
+    for _ in range(8):
+        if page.locator(".window").count() == 0:
+            return
+        page.locator(".window button[aria-label='Close']").first.click()
+        page.wait_for_timeout(350)
 
 
 def signin(page, email: str, password: str) -> None:
@@ -108,7 +140,7 @@ with sync_playwright() as p:
     # ------------------------------------------------------------------
     page.goto(f"{BASE}/os", wait_until="load")
     page.wait_for_selector(".desktop-shell", timeout=15_000)
-    page.locator(".desktop-icon", has_text="Files").dblclick()
+    page.locator(".desktop-icon", has_text="File Explorer").dblclick()
     page.wait_for_selector(".fileman-side", timeout=15_000)
     check("File Manager sidebar shows Quick Access + providers", page.locator(".side-item").count() >= 8)
     side_text = page.locator(".fileman-side").inner_text()
@@ -149,6 +181,7 @@ with sync_playwright() as p:
     # ------------------------------------------------------------------
     # 5. Storage Manager: dashboard + honest unconfigured states.
     # ------------------------------------------------------------------
+    close_windows(page)  # the File Explorer window covers the desktop icons
     page.locator(".desktop-icon", has_text="Storage Manager").dblclick()
     page.wait_for_selector(".storagemanager", timeout=15_000)
     # The usage line arrives async (after connection checks settle).
@@ -175,7 +208,8 @@ with sync_playwright() as p:
     signup(page, email_b, password)
     page.goto(f"{BASE}/os", wait_until="load")
     page.wait_for_selector(".desktop-shell", timeout=15_000)
-    page.locator(".desktop-icon", has_text="Files").dblclick()
+    close_windows(page)  # account B may inherit restored windows on this device
+    page.locator(".desktop-icon", has_text="File Explorer").dblclick()
     page.wait_for_selector(".fileman-list", timeout=15_000)
     b_listing = page.locator(".fileman-list").inner_text()
     check("account B does NOT see account A's file", "probe-upload.txt" not in b_listing, b_listing[:100])
@@ -185,7 +219,9 @@ with sync_playwright() as p:
     check("sign-in works after sign-out", "/boot-center" in page.url)
     page.goto(f"{BASE}/os", wait_until="load")
     page.wait_for_selector(".desktop-shell", timeout=15_000)
-    page.locator(".desktop-icon", has_text="Files").dblclick()
+    close_windows(page)  # session-restore may reopen account A's windows on top
+    # Launch via the taskbar (always clickable) — it reuses the single window.
+    page.locator(".taskbar-app[title='File Explorer']").first.click()
     page.wait_for_selector(".fileman-list", timeout=15_000)
     a_listing = page.locator(".fileman-list").inner_text()
     check("account A's file persisted across accounts and sign-ins", "probe-upload.txt" in a_listing, a_listing[:100])

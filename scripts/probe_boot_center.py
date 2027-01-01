@@ -41,12 +41,29 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def signup(page, email: str, password: str) -> None:
-    page.goto(f"{BASE}/login", wait_until="load")
-    page.get_by_role("button", name="Need an account?").click()
-    page.locator("input[type=email]").fill(email)
-    page.locator("input[type=password]").fill(password)
-    page.get_by_role("button", name="Create account").click()
-    page.wait_for_url("**/boot-center", timeout=20_000)
+    """Sign up, tolerating Firebase latency: retry, then fall back to sign-in."""
+    for attempt in range(3):
+        use_email = email if attempt == 0 else email.replace("@", f"-{attempt}@")
+        try:
+            page.goto(f"{BASE}/login", wait_until="load")
+            page.get_by_role("button", name="Need an account?").click()
+            page.locator("input[type=email]").fill(use_email)
+            page.locator("input[type=password]").fill(password)
+            page.get_by_role("button", name="Create account").click()
+            page.wait_for_url("**/boot-center", timeout=30_000)
+            return
+        except Exception:
+            # The account may exist from a slow first attempt — sign in instead.
+            try:
+                page.goto(f"{BASE}/login", wait_until="load")
+                page.locator("input[type=email]").fill(use_email)
+                page.locator("input[type=password]").fill(password)
+                page.get_by_role("button", name=re.compile("^Sign in$")).click()
+                page.wait_for_url("**/boot-center", timeout=25_000)
+                return
+            except Exception:
+                continue
+    raise RuntimeError("Could not sign up or sign in after retries")
 
 
 with sync_playwright() as p:
@@ -113,39 +130,58 @@ with sync_playwright() as p:
     check("Continue present", page.get_by_role("button", name="Continue").count() == 1)
 
     # ------------------------------------------------------------------
-    # A. Cloudex OS — write a real file via Notepad, refresh, read it back
+    # A. Cloudex OS — write a real file via Notes, refresh, read it back
     # ------------------------------------------------------------------
     page.goto(f"{BASE}/os", wait_until="load")
     # Wait for the real desktop (the loading gate also uses .desktop-shell).
     page.wait_for_selector(".taskbar", timeout=15_000)
     check("desktop renders with taskbar", page.locator(".taskbar").count() == 1)
-    check("start menu opens", True if page.locator(".taskbar-start").click() is None else False)
-    check("start menu has Switch operating system", "Switch operating system" in page.locator(".start-menu").inner_text())
-    page.locator(".start-menu-apps button", has_text="Notepad").click()
+    page.locator(".taskbar-start").click()
+    page.wait_for_selector(".start-menu", timeout=10_000)
+    check("start menu opens", page.locator(".start-menu").count() == 1)
+    check(
+        "start menu links back to the Boot Center",
+        page.locator(".start-menu-footer button[title='Boot Center']").count() == 1,
+    )
+    # Launch Notes from the pinned grid (single-instance window manager).
+    page.locator(".start-menu-apps button", has_text="Notes").click()
     page.wait_for_selector(".notepad-area", timeout=10_000)
     note = "cloudex probe note"
     page.locator(".notepad-area").fill(note)
     page.get_by_role("button", name="Save as").click()
-    page.wait_for_selector(".notepad .alert-info", timeout=10_000)
-    saved = page.locator(".notepad .alert-info").inner_text()
-    check("Notepad saved to Cloudex Shared", "Saved as Documents/notes.txt" in saved, saved)
-    notepad_file = page.locator(".notepad-file").inner_text()
-    check("Notepad shows the shared path", "Documents/notes.txt" in notepad_file, notepad_file)
+    page.wait_for_selector(".file-dialog input[aria-label='File name']", timeout=10_000)
+    page.locator(".file-dialog input[aria-label='File name']").fill("notes")
+    page.locator(".file-dialog .btn-primary", has_text=re.compile("^Save$")).click()
+    page.wait_for_function(
+        """() => (document.querySelector('.notepad .writer-status')?.textContent || '').includes('notes.txt')""",
+        timeout=15_000,
+    )
+    status = page.locator(".notepad .writer-status").inner_text()
+    check("Notes saved to Cloudex Shared", "Documents/notes.txt" in status, status)
 
-    # Full refresh — session + file must come back (Test A).
+    # Full refresh — the session must come back (Test A).
     page.reload(wait_until="load")
-    page.wait_for_selector(".notepad-area", timeout=10_000)
+    page.wait_for_selector(".taskbar", timeout=20_000)
+    page.wait_for_selector(".notepad-area", timeout=15_000)
+    check("Notes window restored after refresh", page.locator(".window").count() >= 1)
+
+    # The saved file lives in Cloudex Shared (OPFS) — reopen it through the
+    # system Open dialog after the refresh and read the exact bytes back.
+    page.get_by_role("button", name="Open", exact=True).click()
+    page.wait_for_selector(".file-dialog", timeout=10_000)
+    page.locator(".dialog-row.file", has_text="notes.txt").dblclick()
+    page.wait_for_timeout(600)
     restored = page.locator(".notepad-area").input_value()
     check("file persists across refresh (Test A)", restored == note, restored[:60])
 
-    # The File Manager sees the same file (same Cloudex Shared store).
-    # A newly opened window must land on top of the restored Notepad window.
-    page.locator(".desktop-icon", has_text="Files").dblclick()
+    # The File Explorer sees the same file (same Cloudex Shared store).
+    # Launch it from the taskbar so no window covers the desktop icons.
+    page.locator(".taskbar-app[title='File Explorer']").click()
     page.wait_for_selector(".fileman-list", timeout=10_000)
     page.locator(".fileman-open", has_text="Documents").click()
     page.wait_for_timeout(400)
     listing = page.locator(".fileman-list").inner_text()
-    check("File Manager lists the notepad file", "notes.txt" in listing, listing[:120])
+    check("File Explorer lists the notes file", "notes.txt" in listing, listing[:120])
 
     # ------------------------------------------------------------------
     # C. Returning user — completed install record, no ISO re-request
