@@ -8,33 +8,40 @@
  *   - snap left, snap right, maximize (keyboard + title-bar drag)
  *   - z-order + focus, taskbar running/active indicators
  *   - windows always stay within the visible desktop
- * The session (theme, wallpaper, open windows) persists per account and is
- * restored on return — including across an OS switch to Windows 7 and back.
  *
- * Apps load lazily on launch (code splitting) — the desktop's first paint
- * carries only the shell.
+ * Shell (Windows 11-inspired, original Cloudex assets):
+ *   - Start menu with search over apps AND files, pinned + all apps,
+ *     recommended (recent files), profile and power (lock / sign out /
+ *     restart / shut down)
+ *   - centred taskbar with pinned + running apps, indicators, right-click
+ *     app menus, system tray, quick settings, notification center
+ *   - Task View with virtual desktops (create / rename / switch / move)
+ *   - desktop icon grid with drag-to-reposition (persisted), context menu
+ *   - lock screen; every control works — nothing is decorative
+ *
+ * The session (theme, wallpaper, open windows, virtual desktops) persists
+ * per account. Apps load lazily on launch through the app registry.
  */
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { signOut, useAuth } from "../lib/firebase";
 import { uidOf } from "../lib/account";
 import {
-  type DesktopAppId,
   type DesktopWindowLayout,
-  type ThemeName,
   applyTheme,
   loadSession,
   saveSession,
 } from "./session";
 import { saveLastUsedOs } from "./prefs";
-// Apps load on launch, not at desktop start: the File Manager + Storage
-// Manager pull the multi-provider storage layer (Firebase Firestore client
-// included) — none of that belongs in the desktop's first paint.
-const FileManagerApp = lazy(() => import("./apps/FileManagerApp").then((m) => ({ default: m.FileManagerApp })));
-const NotepadApp = lazy(() => import("./apps/NotepadApp").then((m) => ({ default: m.NotepadApp })));
-const SettingsApp = lazy(() => import("./apps/SettingsApp").then((m) => ({ default: m.SettingsApp })));
-const StorageManagerApp = lazy(() => import("./apps/StorageManagerApp").then((m) => ({ default: m.StorageManagerApp })));
-const BrowserApp = lazy(() => import("./apps/BrowserApp").then((m) => ({ default: m.BrowserApp })));
+import { APP_COMPONENTS, APPS, appName, searchApps } from "./appRegistry";
+import type { DesktopAppId } from "./fileFormats";
+import { defaultAppForName } from "./fileFormats";
+import { openFile as shellOpenFile, setLaunchHandler } from "./shellApi";
+import { setSettingsUid, useDesktopSettings } from "./desktopSettings";
+import { useNotifications, dismissNotification, clearNotifications, notify } from "./notifications";
+import { FileDialogHost } from "./fileDialogs";
+import { AppIcon, TaskbarAppIcon } from "./shellIcons";
+import { walkSharedTree, createSharedFolder } from "../shared/storage/sharedStore";
 
 function AppLoading(): JSX.Element {
   return (
@@ -51,22 +58,29 @@ interface WinState extends DesktopWindowLayout {
   minimized: boolean;
   maximized: boolean;
   snapped: SnapSide | null;
+  /** File this window was launched with (file association). */
+  openPath: string | null;
+  /** Virtual desktop this window lives on. */
+  desktopId: number;
 }
 
-const APP_META: Record<DesktopAppId, { title: string; icon: string }> = {
-  files: { title: "Files — all storage", icon: "📁" },
-  notepad: { title: "Notepad", icon: "📝" },
-  settings: { title: "Settings", icon: "⚙" },
-  browser: { title: "Browser", icon: "🌐" },
-  storage: { title: "Storage Manager", icon: "🗄" },
-};
-
-const APP_ORDER: DesktopAppId[] = ["files", "notepad", "browser", "storage", "settings"];
+interface VirtualDesktop {
+  id: number;
+  name: string;
+}
 
 /** Taskbar geometry — matches styles.css (.taskbar bottom:10, height:48). */
 const TASKBAR_SPACE = 60;
 const MIN_WIDTH = 320;
 const MIN_HEIGHT = 200;
+
+/** Default desktop icon set (left column order). */
+const DEFAULT_DESKTOP_ICONS: DesktopAppId[] = [
+  "files", "browser", "writer", "sheets", "slides", "pdfreader", "pdftools",
+  "photos", "video", "music", "paint", "notepad", "calculator", "terminal",
+  "codeeditor", "archive", "calendar", "clock", "weather", "appstore",
+  "settings", "storage", "taskmanager",
+];
 
 interface Rect {
   x: number;
@@ -100,23 +114,49 @@ function clampToDesktop(r: Rect): Rect {
   };
 }
 
+/** Recently opened files (Start menu → Recommended). */
+function pushRecent(uid: string, path: string): void {
+  try {
+    const key = `cloudex.recent.${uid}.v1`;
+    const list = JSON.parse(localStorage.getItem(key) ?? "[]") as string[];
+    const next = [path, ...list.filter((p) => p !== path)].slice(0, 12);
+    localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+}
+
 export function CloudexDesktop(): JSX.Element {
   const { user, ready, configured } = useAuth();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const uid = uidOf(user);
+  const settings = useDesktopSettings();
 
   const [windows, setWindows] = useState<WinState[]>([]);
   const [focusedId, setFocusedId] = useState<number | null>(null);
   const zRef = useRef(10);
-  const [theme, setTheme] = useState<ThemeName>("light");
-  const [wallpaper, setWallpaper] = useState("aurora");
-  const [notepadPath, setNotepadPath] = useState<string | null>(null);
   const [startOpen, setStartOpen] = useState(false);
+  const [startQuery, setStartQuery] = useState("");
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [taskViewOpen, setTaskViewOpen] = useState(false);
+  const [locked, setLocked] = useState(false);
   const [clock, setClock] = useState(() => new Date());
   const [switching, setSwitching] = useState(false);
   const nextId = useRef(1);
   const dirty = useRef(false);
+  const notifications = useNotifications();
+
+  // Virtual desktops.
+  const [desktops, setDesktops] = useState<VirtualDesktop[]>([{ id: 1, name: "Desktop 1" }]);
+  const [activeDesktop, setActiveDesktop] = useState(1);
+
+  // Desktop icon positions (per account, persisted).
+  const [iconPositions, setIconPositions] = useState<Record<string, { x: number; y: number }>>({});
+  const [desktopMenu, setDesktopMenu] = useState<{ x: number; y: number } | null>(null);
+  const [taskbarMenu, setTaskbarMenu] = useState<{ x: number; y: number; win: WinState } | null>(null);
+  const iconDrag = useRef<{ app: DesktopAppId; startX: number; startY: number } | null>(null);
 
   const nextZ = useCallback(() => {
     zRef.current += 1;
@@ -124,28 +164,61 @@ export function CloudexDesktop(): JSX.Element {
   }, []);
 
   const openApp = useCallback(
-    (app: DesktopAppId) => {
+    (app: DesktopAppId, openPath: string | null = null) => {
       setStartOpen(false);
+      setTaskViewOpen(false);
+      if (openPath) pushRecent(uid, openPath);
       setWindows((prev) => {
+        // Single instance per app: launching again focuses it — unless a file
+        // is being opened that differs from the window's current file.
         const existing = prev.find((w) => w.app === app);
-        if (existing) {
+        if (existing && (!openPath || existing.openPath === openPath)) {
           const z = nextZ();
           setFocusedId(existing.id);
-          return prev.map((w) => (w.app === app ? { ...w, z, minimized: false } : w));
+          return prev.map((w) => (w.id === existing.id ? { ...w, z, minimized: false, openPath } : w));
         }
+        if (existing && openPath) {
+          // A different file in the same app replaces the window's file.
+          const z = nextZ();
+          setFocusedId(existing.id);
+          return prev.map((w) => (w.id === existing.id ? { ...w, z, minimized: false, openPath } : w));
+        }
+        const meta = APPS.find((a) => a.id === app);
         const count = prev.length;
         const area = desktopArea();
-        const width = Math.min(area.width - 24, app === "files" ? 760 : 640);
-        const height = Math.min(area.height - 24, app === "files" ? 480 : 440);
+        const width = Math.min(area.width - 24, meta?.width ?? 640);
+        const height = Math.min(area.height - 24, meta?.height ?? 440);
         const x = clamp(60 + count * 28, 8, Math.max(8, area.width - width - 8));
         const y = clamp(40 + count * 24, 8, Math.max(8, area.height - height - 24));
         const id = nextId.current++;
         setFocusedId(id);
-        return [...prev, { id, app, x, y, width, height, z: nextZ(), minimized: false, maximized: false, snapped: null }];
+        return [
+          ...prev,
+          { id, app, x, y, width, height, z: nextZ(), minimized: false, maximized: false, snapped: null, openPath, desktopId: activeDesktop },
+        ];
       });
     },
-    [nextZ],
+    [nextZ, uid, activeDesktop],
   );
+
+  // The shell API: apps and the File Explorer launch through this handler.
+  // A path without an app goes to the format registry's default app; folders
+  // (trailing "/") always open the File Explorer.
+  useEffect(() => {
+    setLaunchHandler((app, openPath) => {
+      if (openPath && openPath.endsWith("/")) {
+        openApp("files", openPath);
+        return;
+      }
+      if (openPath) {
+        pushRecent(uid, openPath);
+        openApp(app ?? defaultAppForName(openPath), openPath);
+        return;
+      }
+      openApp(app ?? "files", null);
+    });
+    return () => setLaunchHandler(null);
+  }, [openApp, uid]);
 
   const closeWindow = useCallback((id: number) => {
     setWindows((prev) => {
@@ -216,7 +289,7 @@ export function CloudexDesktop(): JSX.Element {
   /** Alt+Tab: focus the next window in z order. */
   const cycleFocus = useCallback(() => {
     setWindows((prev) => {
-      const candidates = prev.filter((w) => !w.minimized);
+      const candidates = prev.filter((w) => !w.minimized && w.desktopId === activeDesktop);
       if (candidates.length < 2) return prev;
       const sorted = [...candidates].sort((a, b) => b.z - a.z);
       const target = sorted[1]; // second-topmost becomes focused
@@ -224,50 +297,63 @@ export function CloudexDesktop(): JSX.Element {
       setFocusedId(target.id);
       return prev.map((w) => (w.id === target.id ? { ...w, z } : w));
     });
-  }, [nextZ]);
+  }, [nextZ, activeDesktop]);
+
+  const switchDesktop = useCallback((direction: -1 | 1) => {
+    setActiveDesktop((cur) => {
+      const idx = desktops.findIndex((d) => d.id === cur);
+      const next = desktops[idx + direction];
+      return next ? next.id : cur;
+    });
+  }, [desktops]);
 
   // Restore the session.
   useEffect(() => {
     const session = loadSession(uid);
-    setTheme(session.theme);
-    setWallpaper(session.wallpaper);
-    setNotepadPath(session.notepadPath);
+    saveLastUsedOs(uid, "cloudex-os");
+    applyTheme(session.theme);
+    setSettingsUid(uid);
     setWindows(
       session.windows.map((w) => ({
-        ...w,
+        app: w.app,
+        x: w.x,
+        y: w.y,
+        width: w.width,
+        height: w.height,
+        z: w.z,
         id: nextId.current++,
         minimized: false,
         maximized: false,
         snapped: null,
+        openPath: w.openPath ?? null,
+        desktopId: w.desktopId ?? 1,
       })),
     );
-    // Restored windows keep their z order; new windows must open on top.
     zRef.current = Math.max(10, ...session.windows.map((w) => w.z || 0));
-    saveLastUsedOs(uid, "cloudex-os");
-    applyTheme(session.theme);
-    // ?app=settings etc. opens that app on arrival (from the Boot Center).
+    try {
+      const stored = JSON.parse(localStorage.getItem(`cloudex.desktops.${uid}.v1`) ?? "null") as { desktops?: VirtualDesktop[]; active?: number } | null;
+      if (stored?.desktops?.length) setDesktops(stored.desktops);
+      if (stored?.active) setActiveDesktop(stored.active);
+      const positions = JSON.parse(localStorage.getItem(`cloudex.icons.${uid}.v1`) ?? "null") as Record<string, { x: number; y: number }> | null;
+      if (positions) setIconPositions(positions);
+    } catch {
+      // fresh start
+    }
+    // ?app=… opens that app on arrival (from the Boot Center).
     const appParam = params.get("app");
-    if (
-      appParam === "settings" ||
-      appParam === "files" ||
-      appParam === "notepad" ||
-      appParam === "browser" ||
-      appParam === "storage"
-    ) {
-      openApp(appParam);
+    if (appParam) {
+      const known = APPS.find((a) => a.id === appParam);
+      if (known) openApp(known.id);
     }
     // The Google OAuth callback lands on /os?gdrive=connected|error|expired —
     // open the Storage Manager so the user sees the real result.
-    const gdriveResult = params.get("gdrive");
-    if (gdriveResult) {
-      openApp("storage");
-    }
+    if (params.get("gdrive")) openApp("storage");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [uid]);
 
   // Clock.
   useEffect(() => {
-    const t = window.setInterval(() => setClock(new Date()), 30_000);
+    const t = window.setInterval(() => setClock(new Date()), 10_000);
     return () => window.clearInterval(t);
   }, []);
 
@@ -300,6 +386,20 @@ export function CloudexDesktop(): JSX.Element {
       if (e.altKey && e.key === "Tab") {
         e.preventDefault();
         cycleFocus();
+        return;
+      }
+      if (e.ctrlKey && e.metaKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        e.preventDefault();
+        switchDesktop(e.key === "ArrowLeft" ? -1 : 1);
+        return;
+      }
+      if (e.key === "Escape") {
+        setStartOpen(false);
+        setQuickOpen(false);
+        setNotifOpen(false);
+        setTaskViewOpen(false);
+        setDesktopMenu(null);
+        setTaskbarMenu(null);
         return;
       }
       if (e.metaKey && focusedId !== null) {
@@ -338,23 +438,34 @@ export function CloudexDesktop(): JSX.Element {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [focusedId, closeWindow, cycleFocus, snapWindow, toggleMaximize, restoreWindow]);
+  }, [focusedId, closeWindow, cycleFocus, snapWindow, toggleMaximize, restoreWindow, switchDesktop]);
 
   // Persist the session (debounced) and flush on unload.
   useEffect(() => {
     dirty.current = true;
-  }, [windows, theme, wallpaper, notepadPath]);
+  }, [windows, settings.theme, settings.wallpaper]);
 
   useEffect(() => {
     const flush = () => {
       if (!dirty.current) return;
       dirty.current = false;
       saveSession(uid, {
-        theme,
-        wallpaper,
-        notepadPath,
-        windows: windows.map(({ app, x, y, width, height, z }) => ({ app, x, y, width, height, z })),
+        theme: settings.theme,
+        wallpaper: settings.wallpaper,
+        notepadPath: null,
+        windows: windows.map(({ app, x, y, width, height, z, openPath, desktopId }) => ({
+          app, x, y, width, height, z, openPath: openPath ?? undefined, desktopId,
+        })),
       });
+      try {
+        localStorage.setItem(
+          `cloudex.desktops.${uid}.v1`,
+          JSON.stringify({ desktops, active: activeDesktop }),
+        );
+        localStorage.setItem(`cloudex.icons.${uid}.v1`, JSON.stringify(iconPositions));
+      } catch {
+        // ignore
+      }
     };
     const t = window.setInterval(flush, 800);
     window.addEventListener("beforeunload", flush);
@@ -366,19 +477,70 @@ export function CloudexDesktop(): JSX.Element {
       window.removeEventListener("beforeunload", flush);
       document.removeEventListener("visibilitychange", onHide);
     };
-  }, [uid, windows, theme, wallpaper, notepadPath]);
+  }, [uid, windows, settings.theme, settings.wallpaper, desktops, activeDesktop, iconPositions]);
+
+  // Start-menu file search.
+  const [fileHits, setFileHits] = useState<string[]>([]);
+  useEffect(() => {
+    if (!startQuery.trim() || !configured) {
+      setFileHits([]);
+      return;
+    }
+    let alive = true;
+    const t = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const hits: string[] = [];
+          await walkSharedTree(uid, "", (relPath, entry) => {
+            if (hits.length < 8 && entry.kind === "file" && entry.name.toLowerCase().includes(startQuery.toLowerCase())) {
+              hits.push(relPath);
+            }
+          });
+          if (alive) setFileHits(hits);
+        } catch {
+          if (alive) setFileHits([]);
+        }
+      })();
+    }, 220);
+    return () => {
+      alive = false;
+      window.clearTimeout(t);
+    };
+  }, [startQuery, uid, configured]);
 
   const switchOs = () => {
     setSwitching(true);
-    // Session is already persisted by the flush loop; save immediately too.
-    saveSession(uid, {
-      theme,
-      wallpaper,
-      notepadPath,
-      windows: windows.map(({ app, x, y, width, height, z }) => ({ app, x, y, width, height, z })),
-    });
     navigate("/boot-center");
   };
+
+  const shutdown = async () => {
+    await signOut();
+    navigate("/");
+  };
+
+  // Memoised Start-menu data must run before the early returns — React
+  // requires a stable hook order on every render (minified error #310).
+  const appResults = startQuery.trim() ? searchApps(startQuery).slice(0, 8) : [];
+  const pinnedApps: DesktopAppId[] = useMemo(() => {
+    try {
+      const raw = localStorage.getItem("cloudex.startpins.v1");
+      const parsed = raw ? (JSON.parse(raw) as DesktopAppId[]) : null;
+      if (parsed?.length) return parsed;
+    } catch {
+      // defaults
+    }
+    return ["files", "browser", "writer", "sheets", "slides", "photos", "paint", "codeeditor", "notepad", "terminal"];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startOpen]);
+
+  const recentFiles: string[] = useMemo(() => {
+    try {
+      return JSON.parse(localStorage.getItem(`cloudex.recent.${uid}.v1`) ?? "[]") as string[];
+    } catch {
+      return [];
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notifications.length, startOpen, uid]);
 
   if (configured && !ready) {
     return <div className="desktop-shell loading" aria-busy="true"><p className="muted">Loading…</p></div>;
@@ -392,147 +554,520 @@ export function CloudexDesktop(): JSX.Element {
     );
   }
 
-  const visible = windows.filter((w) => !w.minimized).sort((a, b) => a.z - b.z);
-  const focused = windows.find((w) => w.id === focusedId && !w.minimized) ?? null;
+  const desktopWindows = windows.filter((w) => w.desktopId === activeDesktop);
+  const visible = desktopWindows.filter((w) => !w.minimized).sort((a, b2) => a.z - b2.z);
+  const focused = desktopWindows.find((w) => w.id === focusedId && !w.minimized) ?? null;
+
+
+  const saveIconPositions = (next: Record<string, { x: number; y: number }>): void => {
+    setIconPositions(next);
+    try {
+      localStorage.setItem(`cloudex.icons.${uid}.v1`, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
 
   return (
-    <div className={`desktop-shell wallpaper-${wallpaper}`} data-theme={theme}>
-      <div className="desktop-icons">
-        {APP_ORDER.map((app) => (
+    <div
+      className={`desktop-shell wallpaper-${settings.wallpaper} taskbar-${settings.taskbarAlign}`}
+      onContextMenu={(e) => {
+        if (e.target === e.currentTarget || (e.target as HTMLElement).classList.contains("desktop-icons")) {
+          e.preventDefault();
+          setDesktopMenu({ x: e.clientX, y: e.clientY });
+        }
+      }}
+    >
+      <div
+        className="desktop-icons"
+        onPointerMove={(e) => {
+          const d = iconDrag.current;
+          if (!d) return;
+          const dx = e.clientX - d.startX;
+          const dy = e.clientY - d.startY;
+          if (Math.abs(dx) < 4 && Math.abs(dy) < 4) return;
+          const base = defaultIconPos(d.app);
+          saveIconPositions({ ...iconPositions, [d.app]: { x: base.x + dx, y: base.y + dy } });
+        }}
+        onPointerUp={() => {
+          iconDrag.current = null;
+        }}
+      >
+        {DEFAULT_DESKTOP_ICONS.filter(() => settings.showDesktopIcons).map((app, i) => {
+          const pos = iconPositions[app] ?? defaultIconPos(app, i);
+          const meta = APPS.find((a) => a.id === app);
+          return (
+            <button
+              key={app}
+              className="desktop-icon"
+              type="button"
+              style={{ left: pos.x, top: pos.y }}
+              onDoubleClick={() => openApp(app)}
+              onClick={(e) => {
+                if (e.detail === 2) return;
+                if (window.matchMedia("(pointer: coarse)").matches) openApp(app);
+              }}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                iconDrag.current = { app, startX: e.clientX, startY: e.clientY };
+              }}
+              title={meta?.description}
+            >
+              <span className="desktop-icon-art" aria-hidden="true"><AppIcon app={app} /></span>
+              <span className="desktop-icon-label">{appName(app)}</span>
+            </button>
+          );
+        })}
+        {settings.showDesktopIcons ? (
           <button
-            key={app}
             className="desktop-icon"
             type="button"
-            onDoubleClick={() => openApp(app)}
-            onClick={(e) => {
-              if (e.detail === 2) return;
-              // Single tap on touch devices opens too; double-click on desktop.
-              if (window.matchMedia("(pointer: coarse)").matches) openApp(app);
-            }}
+            style={{ left: iconPositions["__recycle"]?.x ?? defaultIconPos("files").x + 104, top: iconPositions["__recycle"]?.y ?? defaultIconPos("files").y }}
+            onDoubleClick={() => shellOpenFile("Recycle Bin/")}
+            onClick={(e) => { if (e.detail !== 2 && window.matchMedia("(pointer: coarse)").matches) shellOpenFile("Recycle Bin/"); }}
+            title="Deleted files (File Explorer → Recycle Bin folder)"
           >
-            <span className="desktop-icon-art" aria-hidden="true">{APP_META[app].icon}</span>
-            <span className="desktop-icon-label">
-              {app === "files" ? "Files" : APP_META[app].title.split(" — ")[0]}
-            </span>
+            <span className="desktop-icon-art" aria-hidden="true"><AppIcon app="recycle" /></span>
+            <span className="desktop-icon-label">Recycle Bin</span>
           </button>
-        ))}
+        ) : null}
       </div>
 
-      {visible.map((w) => (
-        <WindowFrame
-          key={w.id}
-          win={w}
-          focused={w.id === focusedId}
-          title={APP_META[w.app].title}
-          onFocus={() => focusWindow(w.id)}
-          onClose={() => closeWindow(w.id)}
-          onMinimize={() => minimizeWindow(w.id)}
-          onToggleMaximize={() => toggleMaximize(w.id)}
-          onMove={(x, y) => moveWindow(w.id, x, y)}
-          onRestoreGeometry={(rect) => {
-            // Dragging a maximized/snapped window restores it under the pointer.
-            restoreWindow(w.id);
-            setWindows((prev) => prev.map((w2) => (w2.id === w.id ? { ...w2, ...clampToDesktop(rect) } : w2)));
-          }}
-          onResize={(rect) => resizeWindowTo(w.id, rect)}
-        >
-          {w.app === "files" ? (
+      {visible.map((w) => {
+        const Component = APP_COMPONENTS[w.app];
+        const meta = APPS.find((a) => a.id === w.app);
+        return (
+          <WindowFrame
+            key={w.id}
+            win={w}
+            focused={w.id === focusedId}
+            title={w.openPath ? `${appName(w.app)} — ${w.openPath.split("/").pop()}` : appName(w.app)}
+            icon={w.app}
+            onFocus={() => focusWindow(w.id)}
+            onClose={() => closeWindow(w.id)}
+            onMinimize={() => minimizeWindow(w.id)}
+            onToggleMaximize={() => toggleMaximize(w.id)}
+            onMove={(x, y) => moveWindow(w.id, x, y)}
+            onRestoreGeometry={(rect) => {
+              // Dragging a maximized/snapped window restores it under the pointer.
+              restoreWindow(w.id);
+              setWindows((prev) => prev.map((w2) => (w2.id === w.id ? { ...w2, ...clampToDesktop(rect) } : w2)));
+            }}
+            onResize={(rect) => resizeWindowTo(w.id, rect)}
+          >
             <Suspense fallback={<AppLoading />}>
-              <FileManagerApp uid={uid} onOpenText={(p) => { setNotepadPath(p); openApp("notepad"); }} />
+              {Component ? (
+                <Component uid={uid} openPath={w.openPath} />
+              ) : (
+                <p className="muted">This application is not registered.</p>
+              )}
             </Suspense>
-          ) : w.app === "notepad" ? (
-            <Suspense fallback={<AppLoading />}>
-              <NotepadApp uid={uid} path={notepadPath} onPathChange={setNotepadPath} />
-            </Suspense>
-          ) : w.app === "storage" ? (
-            <Suspense fallback={<AppLoading />}>
-              <StorageManagerApp uid={uid} />
-            </Suspense>
-          ) : w.app === "settings" ? (
-            <Suspense fallback={<AppLoading />}>
-              <SettingsApp
-                uid={uid}
-                theme={theme}
-                wallpaper={wallpaper}
-                onTheme={(t) => {
-                  setTheme(t);
-                  applyTheme(t);
-                }}
-                onWallpaper={setWallpaper}
-                onOpenStorage={() => openApp("storage")}
-              />
-            </Suspense>
-          ) : (
-            <Suspense fallback={<AppLoading />}>
-              <BrowserApp />
-            </Suspense>
-          )}
-        </WindowFrame>
-      ))}
+            {/* meta used for size decisions only */}
+            <span hidden aria-hidden="true">{meta?.id}</span>
+          </WindowFrame>
+        );
+      })}
 
+      {/* ---- Start menu ------------------------------------------------- */}
       {startOpen ? (
         <div className="start-menu" role="menu" aria-label="Start menu">
-          <div className="start-menu-apps">
-            {APP_ORDER.map((app) => (
-              <button key={app} type="button" role="menuitem" onClick={() => openApp(app)}>
-                <span aria-hidden="true">{APP_META[app].icon}</span>
-                {app === "files" ? "Files" : APP_META[app].title.split(" — ")[0]}
-              </button>
-            ))}
-          </div>
+          <form
+            className="start-search"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (appResults.length) openApp(appResults[0].id);
+              else if (fileHits.length) shellOpenFile(fileHits[0]);
+            }}
+          >
+            <input
+              autoFocus
+              value={startQuery}
+              onChange={(e) => setStartQuery(e.target.value)}
+              placeholder="Search apps and files…"
+              aria-label="Search apps and files"
+            />
+          </form>
+          {startQuery.trim() ? (
+            <div className="start-results">
+              {appResults.map((a) => (
+                <button key={a.id} type="button" role="menuitem" onClick={() => openApp(a.id)}>
+                  <span aria-hidden="true"><AppIcon app={a.id} small /></span>
+                  <span>
+                    <strong>{a.name}</strong>
+                    <span className="muted xsmall"> App · {a.category}</span>
+                  </span>
+                </button>
+              ))}
+              {fileHits.map((path) => (
+                <button key={path} type="button" role="menuitem" onClick={() => shellOpenFile(path)}>
+                  <span aria-hidden="true">📄</span>
+                  <span>
+                    <strong>{path.split("/").pop()}</strong>
+                    <span className="muted xsmall"> File · {path}</span>
+                  </span>
+                </button>
+              ))}
+              {!appResults.length && !fileHits.length ? (
+                <p className="muted small start-empty">No matches for “{startQuery}”.</p>
+              ) : null}
+            </div>
+          ) : (
+            <>
+              <div className="start-menu-apps" aria-label="Pinned apps">
+                {pinnedApps.map((id) => {
+                  const meta = APPS.find((a) => a.id === id);
+                  if (!meta) return null;
+                  return (
+                    <button key={id} type="button" role="menuitem" onClick={() => openApp(id)} title={meta.description}>
+                      <span aria-hidden="true"><AppIcon app={id} small /></span>
+                      <span className="start-pin-label">{meta.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="start-allapps">
+                <h4 className="xsmall muted">All apps</h4>
+                <div className="start-allapps-list">
+                  {APPS.map((a) => (
+                    <button key={a.id} type="button" role="menuitem" onClick={() => openApp(a.id)}>
+                      <span aria-hidden="true"><AppIcon app={a.id} small /></span> {a.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {recentFiles.length ? (
+                <div className="start-recommended">
+                  <h4 className="xsmall muted">Recommended — recent files</h4>
+                  {recentFiles.slice(0, 5).map((path) => (
+                    <button key={path} type="button" role="menuitem" onClick={() => shellOpenFile(path)}>
+                      <span aria-hidden="true">📄</span>
+                      <span>
+                        <strong>{path.split("/").pop()}</strong>
+                        <span className="muted xsmall"> {path}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </>
+          )}
           <div className="start-menu-footer">
-            <button type="button" role="menuitem" onClick={switchOs} disabled={switching}>
-              ⇄ Switch operating system
+            <button type="button" className="start-user" role="menuitem" onClick={() => openApp("settings")} title={user?.email ?? "local account"}>
+              <span aria-hidden="true">👤</span>
+              <span className="ellipsis">{user?.email ?? "local account"}</span>
             </button>
+            <button type="button" role="menuitem" onClick={() => setLocked(true)} title="Lock the desktop (this screen)">🔒</button>
+            <button type="button" role="menuitem" onClick={switchOs} disabled={switching} title="Boot Center">⇄</button>
             {configured ? (
-              <button type="button" role="menuitem" onClick={() => void signOut()}>
-                ⏻ Sign out
-              </button>
+              <>
+                <button type="button" role="menuitem" onClick={() => window.location.reload()} title="Restart Cloudex (reloads the app)">⟳</button>
+                <button type="button" role="menuitem" onClick={() => void shutdown()} title="Sign out and return to the home page">⏻</button>
+              </>
             ) : null}
           </div>
         </div>
       ) : null}
 
+      {/* ---- Task view / virtual desktops -------------------------------- */}
+      {taskViewOpen ? (
+        <div className="taskview" role="dialog" aria-label="Task view">
+          <div className="taskview-desktops">
+            {desktops.map((d) => (
+              <div key={d.id} className={`taskview-desktop ${d.id === activeDesktop ? "active" : ""}`}>
+                <button
+                  type="button"
+                  className="taskview-desktop-thumb"
+                  onClick={() => { setActiveDesktop(d.id); setTaskViewOpen(false); }}
+                  onDoubleClick={() => {
+                    const name = window.prompt("Rename desktop", d.name);
+                    if (name?.trim()) setDesktops((prev) => prev.map((x) => (x.id === d.id ? { ...x, name: name.trim() } : x)));
+                  }}
+                  aria-label={`${d.name} — click to switch, double-click to rename`}
+                >
+                  {windows.filter((w) => w.desktopId === d.id).map((w) => (
+                    <span key={w.id} className="taskview-window-chip">{appName(w.app)}</span>
+                  ))}
+                </button>
+                <span className="xsmall muted">{d.name}</span>
+                {desktops.length > 1 ? (
+                  <button
+                    type="button"
+                    className="link xsmall"
+                    onClick={() => {
+                      setDesktops((prev) => prev.filter((x) => x.id !== d.id));
+                      setWindows((prev) => prev.map((w) => (w.desktopId === d.id ? { ...w, desktopId: activeDesktop } : w)));
+                      if (activeDesktop === d.id) setActiveDesktop(desktops.find((x) => x.id !== d.id)?.id ?? 1);
+                    }}
+                  >
+                    close
+                  </button>
+                ) : null}
+              </div>
+            ))}
+            <button
+              type="button"
+              className="taskview-add"
+              onClick={() => {
+                const id = Math.max(...desktops.map((d) => d.id)) + 1;
+                setDesktops((prev) => [...prev, { id, name: `Desktop ${prev.length + 1}` }]);
+                setActiveDesktop(id);
+              }}
+            >
+              + New desktop
+            </button>
+          </div>
+          <div className="taskview-windows">
+            {desktopWindows.map((w) => (
+              <div key={w.id} className={`taskview-window ${w.id === focusedId ? "active" : ""}`}>
+                <button type="button" onClick={() => { focusWindow(w.id); setTaskViewOpen(false); }}>
+                  <span aria-hidden="true"><AppIcon app={w.app} small /></span>
+                  <span className="small">{appName(w.app)}</span>
+                </button>
+                <div className="taskview-window-actions xsmall">
+                  <select
+                    value={w.desktopId}
+                    aria-label={`Move ${appName(w.app)} to desktop`}
+                    onChange={(e) => {
+                      const target = Number(e.target.value);
+                      setWindows((prev) => prev.map((x) => (x.id === w.id ? { ...x, desktopId: target } : x)));
+                    }}
+                  >
+                    {desktops.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+                  </select>
+                  <button type="button" className="link" onClick={() => closeWindow(w.id)}>close</button>
+                </div>
+              </div>
+            ))}
+            {!desktopWindows.length ? <p className="muted small">No windows on this desktop.</p> : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* ---- Quick settings ---------------------------------------------- */}
+      {quickOpen ? (
+        <div className="quicksettings" role="dialog" aria-label="Quick settings">
+          <div className="quicksettings-toggles">
+            <button type="button" className={`qs-tile ${settings.theme === "dark" ? "on" : ""}`} onClick={() => import("./desktopSettings").then((m) => m.setTheme(settings.theme === "dark" ? "light" : "dark"))}>
+              <span aria-hidden="true">{settings.theme === "dark" ? "🌙" : "☀"}</span> Dark mode
+            </button>
+            <button type="button" className={`qs-tile ${document.fullscreenElement ? "on" : ""}`} onClick={() => { if (document.fullscreenElement) void document.exitFullscreen(); else void document.documentElement.requestFullscreen(); }}>
+              <span aria-hidden="true">⛶</span> Fullscreen
+            </button>
+            <button type="button" className={`qs-tile ${settings.taskbarAlign === "left" ? "on" : ""}`} onClick={() => import("./desktopSettings").then((m) => m.setTaskbarAlign(settings.taskbarAlign === "left" ? "center" : "left"))}>
+              <span aria-hidden="true">▤</span> Taskbar left
+            </button>
+            <button type="button" className="qs-tile" onClick={() => openApp("settings")}>
+              <span aria-hidden="true">⚙</span> All settings
+            </button>
+          </div>
+          <div className="quicksettings-note muted xsmall">
+            Cloudex controls Cloudex (theme, layout, app settings). It cannot control physical hardware — Wi-Fi,
+            Bluetooth and device brightness belong to your computer, not the web page.
+          </div>
+        </div>
+      ) : null}
+
+      {/* ---- Notification center ----------------------------------------- */}
+      {notifOpen ? (
+        <div className="notifcenter" role="dialog" aria-label="Notifications and calendar">
+          <div className="notifcenter-list">
+            <div className="notifcenter-head">
+              <h4 className="small">Notifications</h4>
+              <button type="button" className="link xsmall" onClick={clearNotifications}>Clear all</button>
+            </div>
+            {notifications.map((n) => (
+              <div key={n.id} className="notifcenter-item">
+                <strong className="small">{n.title}</strong>
+                {n.body ? <p className="muted xsmall">{n.body}</p> : null}
+                <span className="muted xsmall">{new Date(n.at).toLocaleTimeString()}</span>
+                <button type="button" className="link xsmall" onClick={() => dismissNotification(n.id)} aria-label="Dismiss">✕</button>
+              </div>
+            ))}
+            {!notifications.length ? <p className="muted small">No notifications.</p> : null}
+          </div>
+          <div className="notifcenter-calendar">
+            <MiniCalendar now={clock} />
+          </div>
+        </div>
+      ) : null}
+
+      {/* ---- Toasts ------------------------------------------------------ */}
+      {notifications[0] ? <Toast key={notifications[0].id} title={notifications[0].title} body={notifications[0].body} /> : null}
+
+      {/* ---- Desktop context menu --------------------------------------- */}
+      {desktopMenu ? (
+        <div
+          className="ctxmenu-backdrop"
+          onPointerDown={() => setDesktopMenu(null)}
+          onContextMenu={(e) => { e.preventDefault(); setDesktopMenu(null); }}
+        >
+          <div
+            className="ctxmenu panel"
+            style={{ left: Math.min(desktopMenu.x, window.innerWidth - 240), top: Math.min(desktopMenu.y, window.innerHeight - 320) }}
+            role="menu"
+            aria-label="Desktop menu"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => {
+              const name = window.prompt("New folder name", "New folder");
+              setDesktopMenu(null);
+              if (name?.trim()) {
+                void createSharedFolder(uid, name.trim()).then(() => notify("Cloudex Desktop", `Created ${name.trim()} in Cloudex Shared`)).catch((err: unknown) => notify("Cloudex Desktop", `${err instanceof Error ? err.message : String(err)}`));
+              }
+            }}>New folder (in Cloudex Shared)</button>
+            <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => { saveIconPositions({}); setDesktopMenu(null); }}>Sort icons (reset positions)</button>
+            <div className="ctxmenu-sep" />
+            <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => { import("./desktopSettings").then((m) => m.setShowDesktopIcons(!settings.showDesktopIcons)); setDesktopMenu(null); }}>
+              {settings.showDesktopIcons ? "Hide desktop icons" : "Show desktop icons"}
+            </button>
+            <div className="ctxmenu-sep" />
+            <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => { openApp("settings"); setDesktopMenu(null); }}>Display settings</button>
+            <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => { openApp("settings"); setDesktopMenu(null); }}>Personalise</button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* ---- Taskbar ------------------------------------------------------ */}
       <div className="taskbar">
         <button
           className={`taskbar-start ${startOpen ? "open" : ""}`}
           type="button"
           aria-expanded={startOpen}
           aria-label="Start"
-          onClick={() => setStartOpen((o) => !o)}
+          onClick={() => { setStartOpen((o) => !o); setStartQuery(""); }}
         >
           <span className="brand-mark small" aria-hidden="true" />
-          Start
+        </button>
+        <button className="taskbar-iconbtn" type="button" aria-label="Search" onClick={() => { setStartOpen(true); setStartQuery(""); }}>
+          <span aria-hidden="true">🔍</span>
+        </button>
+        <button className={`taskbar-iconbtn ${taskViewOpen ? "on" : ""}`} type="button" aria-label="Task view" aria-pressed={taskViewOpen} onClick={() => { setTaskViewOpen((o) => !o); setStartOpen(false); }}>
+          <span aria-hidden="true">▦</span>
         </button>
         <div className="taskbar-apps">
-          {windows.map((w) => {
-            const active = focused !== null && w.id === focused.id;
+          {/* Pinned apps always visible; open windows get indicators. */}
+          {Array.from(new Set([...pinnedApps, ...desktopWindows.map((w) => w.app)])).map((app) => {
+            const appWindows = desktopWindows.filter((w) => w.app === app);
+            const active = focused !== null && appWindows.some((w) => w.id === focused.id);
+            const running = appWindows.length > 0;
             return (
               <button
-                key={w.id}
+                key={app}
                 type="button"
-                className={`taskbar-app ${w.minimized ? "min" : "running"} ${active ? "active" : ""}`}
-                onClick={() =>
-                  w.minimized || !active
-                    ? focusWindow(w.id)
-                    : minimizeWindow(w.id) /* clicking the active window's button minimizes it */
-                }
-                title={APP_META[w.app].title}
+                className={`taskbar-app ${active ? "active" : ""} ${running ? "running" : ""}`}
+                onClick={() => {
+                  if (!running) { openApp(app); return; }
+                  const w = appWindows[0];
+                  if (!w.minimized && active) minimizeWindow(w.id);
+                  else focusWindow(w.id);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  if (running) setTaskbarMenu({ x: e.clientX, y: e.clientY, win: appWindows[0] });
+                }}
+                title={appName(app)}
                 aria-pressed={active}
               >
-                <span aria-hidden="true">{APP_META[w.app].icon}</span>
-                <span className="taskbar-app-label">
-                  {APP_META[w.app].title.split(" — ")[0]}
-                </span>
+                <span aria-hidden="true"><TaskbarAppIcon app={app} /></span>
                 <span className="taskbar-indicator" aria-hidden="true" />
               </button>
             );
           })}
         </div>
-        <div className="taskbar-clock" aria-label="Clock">
+        <button className="taskbar-iconbtn" type="button" aria-label="Quick settings" aria-expanded={quickOpen} onClick={() => { setQuickOpen((o) => !o); setNotifOpen(false); }}>
+          <span aria-hidden="true">🎛</span>
+        </button>
+        <button className="taskbar-iconbtn notifbtn" type="button" aria-label="Notifications" aria-expanded={notifOpen} onClick={() => { setNotifOpen((o) => !o); setQuickOpen(false); }}>
+          <span aria-hidden="true">🔔</span>
+          {notifications.length ? <span className="notifbadge" aria-label={`${notifications.length} notifications`}>{notifications.length}</span> : null}
+        </button>
+        <button className="taskbar-clock" type="button" aria-label="Clock and calendar" onClick={() => { setNotifOpen((o) => !o); setQuickOpen(false); }}>
           <span>{clock.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
           <span className="muted xsmall">{clock.toLocaleDateString()}</span>
+        </button>
+      </div>
+
+      {/* ---- Taskbar app context menu ------------------------------------ */}
+      {taskbarMenu ? (
+        <div
+          className="ctxmenu-backdrop"
+          onPointerDown={() => setTaskbarMenu(null)}
+          onContextMenu={(e) => { e.preventDefault(); setTaskbarMenu(null); }}
+        >
+          <div
+            className="ctxmenu panel"
+            style={{ left: Math.min(taskbarMenu.x, window.innerWidth - 220), top: taskbarMenu.y - 130 }}
+            role="menu"
+            aria-label="App window menu"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => { focusWindow(taskbarMenu.win.id); setTaskbarMenu(null); }}>Open</button>
+            <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => { minimizeWindow(taskbarMenu.win.id); setTaskbarMenu(null); }}>Minimise</button>
+            <button className="ctxmenu-item" type="button" role="menuitem" onClick={() => { closeWindow(taskbarMenu.win.id); setTaskbarMenu(null); }}>Close</button>
+          </div>
         </div>
+      ) : null}
+
+      {/* ---- Lock screen --------------------------------------------------- */}
+      {locked ? (
+        <div className="lockscreen" role="dialog" aria-label="Lock screen">
+          <div className="lockscreen-clock">
+            <span className="lockscreen-time">{clock.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+            <span className="lockscreen-date">{clock.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })}</span>
+          </div>
+          <p className="muted small">Signed in as {user?.email ?? "local account"}</p>
+          <button className="btn btn-primary" type="button" onClick={() => setLocked(false)}>Unlock</button>
+          <p className="muted xsmall">
+            The Cloudex lock screen hides the desktop until you unlock it. It is not operating-system
+            security — your browser session is still signed in.
+          </p>
+        </div>
+      ) : null}
+
+      {/* ---- System file dialogs ------------------------------------------ */}
+      <FileDialogHost />
+    </div>
+  );
+
+  function defaultIconPos(app: DesktopAppId, index?: number): { x: number; y: number } {
+    const i = index ?? DEFAULT_DESKTOP_ICONS.indexOf(app);
+    const perColumn = Math.max(4, Math.floor((window.innerHeight - TASKBAR_SPACE - 16) / 96));
+    return { x: 14 + Math.floor(i / perColumn) * 100, y: 14 + (i % perColumn) * 96 };
+  }
+}
+
+/** A transient toast for the newest notification. */
+function Toast({ title, body }: { title: string; body: string }): JSX.Element | null {
+  const [show, setShow] = useState(true);
+  useEffect(() => {
+    const t = window.setTimeout(() => setShow(false), 4200);
+    return () => window.clearTimeout(t);
+  }, []);
+  if (!show) return null;
+  return (
+    <div className="toast" role="status">
+      <strong className="small">{title}</strong>
+      {body ? <p className="muted xsmall">{body}</p> : null}
+    </div>
+  );
+}
+
+/** Mini month calendar for the notification center. */
+function MiniCalendar({ now }: { now: Date }): JSX.Element {
+  const first = new Date(now.getFullYear(), now.getMonth(), 1);
+  const startDay = (first.getDay() + 6) % 7;
+  const total = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  const cells: number[] = [];
+  for (let i = 0; i < startDay; i++) cells.push(0);
+  for (let d = 1; d <= total; d++) cells.push(d);
+  return (
+    <div>
+      <h4 className="small">{now.toLocaleDateString(undefined, { month: "long", year: "numeric" })}</h4>
+      <div className="minical-grid">
+        {["M", "T", "W", "T", "F", "S", "S"].map((d, i) => <span key={i} className="muted xsmall">{d}</span>)}
+        {cells.map((d, i) => (
+          <span key={i} className={`minical-day ${d === now.getDate() ? "today" : ""}`}>{d || ""}</span>
+        ))}
       </div>
     </div>
   );
@@ -553,6 +1088,7 @@ function WindowFrame({
   win,
   focused,
   title,
+  icon,
   children,
   onFocus,
   onClose,
@@ -565,6 +1101,7 @@ function WindowFrame({
   win: WinState;
   focused: boolean;
   title: string;
+  icon: DesktopAppId;
   children: React.ReactNode;
   onFocus: () => void;
   onClose: () => void;
@@ -683,6 +1220,7 @@ function WindowFrame({
           onToggleMaximize();
         }}
       >
+        <span className="window-title-icon" aria-hidden="true"><AppIcon app={icon} tiny /></span>
         <span className="window-title-text">{title}</span>
         {/* Buttons stop pointerdown so a click never becomes a drag. */}
         <span className="window-controls" onPointerDown={(e) => e.stopPropagation()}>
