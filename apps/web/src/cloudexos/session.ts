@@ -11,9 +11,12 @@
  * restoring the session restores exactly what the user sees, nothing is
  * "running" in the background.
  */
+import { APP_IDS } from "./fileFormats";
+import type { DesktopAppId } from "./fileFormats";
+
 export type ThemeName = "light" | "dark";
 
-export type DesktopAppId = "files" | "notepad" | "settings" | "browser" | "storage";
+export type { DesktopAppId };
 
 export interface DesktopWindowLayout {
   app: DesktopAppId;
@@ -23,6 +26,10 @@ export interface DesktopWindowLayout {
   height: number;
   /** Max Z order at save time; used to restore focus order (lowest first). */
   z: number;
+  /** Shared-store file the window was opened with (file association). */
+  openPath?: string | null;
+  /** Virtual desktop the window lives on. */
+  desktopId?: number;
 }
 
 export interface CloudexOsSession {
@@ -63,7 +70,7 @@ export function loadSession(uid: string): CloudexOsSession {
       ? parsed.windows.filter(
           (w): w is DesktopWindowLayout =>
             !!w &&
-            (w.app === "files" || w.app === "notepad" || w.app === "settings" || w.app === "browser") &&
+            (APP_IDS as readonly string[]).includes(w.app) &&
             typeof w.x === "number" &&
             typeof w.y === "number" &&
             typeof w.width === "number" &&
