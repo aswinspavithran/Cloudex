@@ -92,6 +92,9 @@ with sync_playwright() as p:
         sys.exit(1)
 
     check("post-signup lands on the Boot Center", "/boot-center" in page.url)
+    # Lazy route: wait for the Boot Center's own heading — the login page's
+    # <h1> is still mounted for a moment after the URL flips.
+    page.wait_for_selector("h1:has-text('Welcome to Cloudex')", timeout=20_000)
     check(
         "Boot Center heading after sign-in",
         page.locator("h1").inner_text() == "Welcome to Cloudex",

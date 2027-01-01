@@ -52,6 +52,26 @@ export default defineConfig({
         main: fileURLToPath(new URL("index.html", import.meta.url)),
         emulator: fileURLToPath(new URL("emulator.html", import.meta.url)),
       },
+      output: {
+        // Framework vendor chunk: react/react-dom/react-router change far
+        // less often than app code, so browsers keep re-serving them from
+        // cache across deploys. Firebase (auth+firestore) is deliberately
+        // NOT forced into a manual chunk — it follows the lazy routes that
+        // import it, so the sign-in page never downloads the Firestore
+        // client (tree-shaking + dynamic chunks handle it).
+        manualChunks(id) {
+          if (
+            id.includes("node_modules/react/") ||
+            id.includes("node_modules/react-dom/") ||
+            id.includes("node_modules/scheduler/") ||
+            id.includes("node_modules/react-router") ||
+            id.includes("node_modules/@remix-run/router")
+          ) {
+            return "vendor-react";
+          }
+          return undefined;
+        },
+      },
     },
   },
   server: {
