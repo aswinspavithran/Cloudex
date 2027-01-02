@@ -498,6 +498,16 @@ select {
 .iso-report h3 {
   margin: 0 0 6px;
 }
+.iso-verdict {
+  margin: 0 0 10px;
+  font-weight: 600;
+}
+.iso-verdict.ok {
+  color: rgb(16, 137, 92);
+}
+.iso-verdict.bad {
+  color: rgb(200, 60, 60);
+}
 .check-list {
   list-style: none;
   margin: 10px 0;

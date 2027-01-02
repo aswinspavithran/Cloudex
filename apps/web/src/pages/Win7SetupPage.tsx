@@ -94,14 +94,22 @@ export function Win7SetupPage(): JSX.Element {
       if (!file) return;
       setError(null);
       setIsoReport(null);
+      // Keep the picked file regardless of the outcome: the user can retry
+      // validation on the same selection without re-browsing.
+      setIsoFile(file);
+      setStep("upload");
       setSetupLivePhase("validating");
       setValidating(`Validating ${file.name}…`);
       try {
         const report = await validateWindows7Iso(file);
         setIsoReport(report);
         if (report.isWindows7Media) {
-          setIsoFile(file);
           setStep("options");
+        } else {
+          setError(
+            report.error ??
+              "This file does not look like Windows 7 SP1 installation media — see the failed checks below.",
+          );
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -303,6 +311,17 @@ export function Win7SetupPage(): JSX.Element {
                     <span className="progress-bar" style={{ width: "60%" }} />
                     <span className="progress-label">{validating}</span>
                   </div>
+                ) : isoFile && !isoReport?.isWindows7Media ? (
+                  <div className="form-actions">
+                    <button
+                      className="btn"
+                      type="button"
+                      onClick={() => void onPickIso(isoFile)}
+                      disabled={validating !== null}
+                    >
+                      Validate again
+                    </button>
+                  </div>
                 ) : null}
                 <p className="muted xsmall">
                   Microsoft no longer offers direct Windows 7 ISO downloads (support ended January
@@ -314,6 +333,16 @@ export function Win7SetupPage(): JSX.Element {
 
             {isoReport ? (
               <div className={`iso-report ${isoReport.isWindows7Media ? "ok" : "bad"}`}>
+                {isoReport.isWindows7Media ? (
+                  <p className="iso-verdict ok" role="status">
+                    ✓ Valid Windows 7 installation media — ISO 9660{isoReport.hasElTorito ? " + El Torito boot record" : ""},
+                    bootable installer payload detected. Ready to continue.
+                  </p>
+                ) : isoReport.error ? (
+                  <p className="iso-verdict bad" role="alert">
+                    ✗ {isoReport.error}
+                  </p>
+                ) : null}
                 <p className="muted small">
                   {isoReport.fileName} · {formatBytes(isoReport.fileSizeBytes)} · validator:{" "}
                   {isoReport.engine}
