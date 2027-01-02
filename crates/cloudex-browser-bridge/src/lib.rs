@@ -97,7 +97,25 @@ impl IsoPvdInfo {
 /// Scan the first ~32 KiB of a file for the ISO 9660 primary volume
 /// descriptor (sector 16) and the El Torito boot record (usually sector 17).
 ///
-/// Returns an `IsoPvdInfo`; check `.found` before using any other field.
+/// The primary volume descriptor layout follows ECMA-119 §8.4 (the offsets
+/// below are the standard ones used by every mastering tool — oscdimg,
+/// genisoimage, pycdlib, xorriso — and are covered by the tests):
+///
+/// ```text
+///   0   descriptor type (1 = PVD), 1..6 "CD001", 6 version
+///   8   system identifier (32),  40 volume identifier (32)
+///   80  volume space size (LE u32 @80 + BE u32 @84)
+///   120 volume set size (LE u16 @120 + BE u16 @122)
+///   124 volume sequence number (LE u16 @124 + BE u16 @126)
+///   128 logical block size (LE u16 @128 + BE u16 @130)
+///   132 path table size (LE u32 @132 + BE u32 @136)
+///   140 type-L path table LBA (LE), 144 optional, 148 type-M (BE), 152
+///   156 root directory record (34 bytes, a standard directory record)
+/// ```
+///
+/// Both-endian fields are cross-checked; a mismatch is malformed media, not
+/// a value to guess. Returns an `IsoPvdInfo`; check `.found` before using any
+/// other field.
 #[wasm_bindgen]
 pub fn parse_pvd(first_bytes: &[u8]) -> IsoPvdInfo {
     let mut info = IsoPvdInfo {
@@ -112,6 +130,8 @@ pub fn parse_pvd(first_bytes: &[u8]) -> IsoPvdInfo {
         el_torito_catalog_lba: 0,
     };
 
+    const PVD_SECTOR: usize = 16;
+
     if first_bytes.len() < (PVD_SECTOR + 1) * ISO_BLOCK {
         info.error = format!(
             "file too small for an ISO descriptor region (need at least {} bytes)",
@@ -119,8 +139,6 @@ pub fn parse_pvd(first_bytes: &[u8]) -> IsoPvdInfo {
         );
         return info;
     }
-
-    const PVD_SECTOR: usize = 16;
 
     for sector in PVD_SECTOR..(first_bytes.len() / ISO_BLOCK) {
         let off = sector * ISO_BLOCK;
@@ -132,18 +150,82 @@ pub fn parse_pvd(first_bytes: &[u8]) -> IsoPvdInfo {
             PVD_TYPE if !info.found => {
                 let label_raw = &desc[40..72];
                 info.volume_label = a_string(label_raw);
-                info.volume_blocks = u32::from_le_bytes(desc[80..84].try_into().unwrap());
-                info.block_size = u16::from_le_bytes(desc[136..138].try_into().unwrap()) as u32;
-                if info.block_size == 0 {
-                    info.block_size = ISO_BLOCK as u32;
+
+                // Volume space size: both-endian u32 @80.
+                let le = u32::from_le_bytes(desc[80..84].try_into().unwrap());
+                let be = u32::from_be_bytes(desc[84..88].try_into().unwrap());
+                if le == 0 {
+                    info.error = "primary volume descriptor declares zero blocks".into();
+                    return info;
                 }
-                let root = &desc[164..198];
-                if root[0] < 34 {
+                if le != be {
+                    info.error = format!(
+                        "volume space size endianness mismatch (LE {le} vs BE {be})"
+                    );
+                    return info;
+                }
+                info.volume_blocks = le;
+
+                // Logical block size: both-endian u16 @128.
+                let bs_le = u16::from_le_bytes(desc[128..130].try_into().unwrap());
+                let bs_be = u16::from_be_bytes(desc[130..132].try_into().unwrap());
+                if bs_le == 0 || !bs_le.is_power_of_two() || bs_le != bs_be {
+                    info.error = format!(
+                        "logical block size is malformed (LE {bs_le} vs BE {bs_be})"
+                    );
+                    return info;
+                }
+                info.block_size = bs_le as u32;
+
+                // Root directory record: at least the mandatory 34 bytes at
+                // offset 156 (a record length is a u8, so it always fits in
+                // the descriptor sector from there).
+                let root = &desc[156..190];
+                let record_len = root[0] as usize;
+                if record_len < 34 {
                     info.error = "root directory record is malformed".into();
                     return info;
                 }
-                info.root_dir_lba = u32::from_le_bytes(root[2..6].try_into().unwrap());
-                info.root_dir_len = u64::from_le_bytes(root[10..18].try_into().unwrap());
+                // The root record must describe a directory.
+                if root[25] & 0x02 == 0 {
+                    info.error = "root directory record is not a directory".into();
+                    return info;
+                }
+                // Extent LBA: both-endian u32 at record bytes 2..10.
+                let lba_le = u32::from_le_bytes(root[2..6].try_into().unwrap());
+                let lba_be = u32::from_be_bytes(root[6..10].try_into().unwrap());
+                if lba_le != lba_be {
+                    info.error =
+                        format!("root directory extent endianness mismatch (LE {lba_le} vs BE {lba_be})");
+                    return info;
+                }
+                // Data length: both-endian u32 at record bytes 10..18 (a
+                // directory record length field is a 32-bit both-endian
+                // value, NOT a 64-bit field).
+                let len_le = u32::from_le_bytes(root[10..14].try_into().unwrap());
+                let len_be = u32::from_be_bytes(root[14..18].try_into().unwrap());
+                if len_le != len_be {
+                    info.error =
+                        format!("root directory length endianness mismatch (LE {len_le} vs BE {len_be})");
+                    return info;
+                }
+                if lba_le == 0 || len_le == 0 {
+                    info.error = "root directory extent is empty".into();
+                    return info;
+                }
+                // The root extent must lie inside the declared volume.
+                let extent_blocks =
+                    (len_le as u64 + info.block_size as u64 - 1) / info.block_size as u64;
+                if lba_le as u64 + extent_blocks > info.volume_blocks as u64 {
+                    info.error = format!(
+                        "root directory extent ({lba_le}+{extent_blocks} blocks) lies outside the volume ({} blocks)",
+                        info.volume_blocks
+                    );
+                    return info;
+                }
+
+                info.root_dir_lba = lba_le;
+                info.root_dir_len = len_le as u64;
                 info.found = true;
             }
             0 => {
@@ -208,44 +290,71 @@ impl DirEntryLookup {
 /// Look up `name` (case-insensitive, `;1` version suffix ignored) in the
 /// bytes of an ISO 9660 directory extent.
 ///
-/// The extent is a sequence of directory records; a record never crosses a
-/// 2048-byte boundary, so a zero length byte means "skip to the next sector".
+/// `sector_size` is the volume's logical block size (from the PVD — 2048 for
+/// all bootable CD/DVD media); directory records never cross a logical
+/// sector boundary, so a zero length byte means "skip to the next sector".
+///
+/// Record layout (ECMA-119 §9.1): length @0, XA length @1, extent LBA
+/// (both-endian u32) @2..10, data length (both-endian u32) @10..18, flags
+/// @25, identifier length @32, identifier @33.. Records shorter than 34
+/// bytes or crossing a sector boundary are malformed and stop the scan.
 #[wasm_bindgen]
-pub fn find_dir_entry(dir_bytes: &[u8], name: &str) -> DirEntryLookup {
+pub fn find_dir_entry(dir_bytes: &[u8], name: &str, sector_size: u32) -> DirEntryLookup {
     let mut out = DirEntryLookup {
         found: false,
         lba: 0,
         len: 0,
         is_dir: false,
     };
+    let sector = if sector_size >= 512 { sector_size as usize } else { ISO_BLOCK };
     let wanted = name.to_ascii_uppercase();
     let mut pos = 0usize;
     while pos + 33 <= dir_bytes.len() {
         let record_len = dir_bytes[pos] as usize;
         if record_len == 0 {
             // Advance to the next sector boundary.
-            pos = ((pos / ISO_BLOCK) + 1) * ISO_BLOCK;
+            let next = (pos / sector + 1) * sector;
+            if next == pos {
+                break; // Defensive: sector_size <= 0.
+            }
+            pos = next;
             continue;
+        }
+        if record_len < 34 {
+            break; // Malformed: a directory record is at least 34 bytes.
         }
         if pos + record_len > dir_bytes.len() {
             break; // Truncated extent.
+        }
+        if pos / sector != (pos + record_len - 1) / sector {
+            break; // Malformed: records never cross a sector boundary.
         }
         let rec = &dir_bytes[pos..pos + record_len];
         let name_len = rec[32] as usize;
         if name_len > 0 && 33 + name_len <= rec.len() {
             let raw_name = &rec[33..33 + name_len];
-            // Strip the version suffix ";n".
+            // Strip the version suffix ";n" and the optional extension
+            // separator dot before it — extension-less files are written
+            // "BOOTMGR.;1" by mastering tools (ECMA-119 §7.5 allows the
+            // trailing separator when the extension is empty).
             let base_len = raw_name
                 .iter()
                 .position(|&b| b == b';')
                 .unwrap_or(raw_name.len());
-            let entry_name = String::from_utf8_lossy(&raw_name[..base_len]).to_ascii_uppercase();
+            let mut base = &raw_name[..base_len];
+            if base.last() == Some(&b'.') {
+                base = &base[..base.len() - 1];
+            }
+            let entry_name = String::from_utf8_lossy(base).to_ascii_uppercase();
             // Skip the self (\0) and parent (\1) records.
             let is_dot_record = name_len == 1 && (raw_name[0] == 0 || raw_name[0] == 1);
             if !is_dot_record && entry_name == wanted {
                 out.found = true;
                 out.lba = u32::from_le_bytes(rec[2..6].try_into().unwrap());
-                out.len = u64::from_le_bytes(rec[10..18].try_into().unwrap());
+                // Data length is a both-endian u32 pair (max 4 GiB − 1 per
+                // extent; larger files use multi-extent records, which
+                // Windows 7 media does not need for its < 4 GiB payloads).
+                out.len = u32::from_le_bytes(rec[10..14].try_into().unwrap()) as u64;
                 out.is_dir = rec[25] & 0x02 != 0;
                 return out;
             }
