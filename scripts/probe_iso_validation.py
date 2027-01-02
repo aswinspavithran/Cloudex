@@ -1,17 +1,20 @@
 """Cloudex-OS ISO-validator probe (browser, real WASM).
 
-Drives the real /win7-setup page in headless Chromium against three
+Drives the real /win7-setup page in headless Chromium against four
 synthetic ISOs (see scripts/iso_fixtures.py):
 
-  1. A 3.11 GiB sparse, Windows-7-shaped ISO 9660 image — validated by the
-     Rust→WASM module (the report must say `rust-wasm`), all checks pass,
+  1. A 3.11 GiB sparse image in the shape of real Windows 7 retail media:
+     full UDF file tree, EMPTY ISO 9660 bridge, El Torito boot — validated
+     by the Rust→WASM module via the UDF fallback, all checks pass,
      Continue enables, the file stays selected. Wall-clock time proves the
      validator streams a few kilobytes rather than reading 3.11 GiB.
-  2. A malformed image (root directory record shorter than 34 bytes) —
+  2. A classic ISO 9660 image with the installer files in its own tree —
+     the pure ISO path still validates.
+  3. A malformed image (root directory record shorter than 34 bytes) —
      the exact error the user saw before the fix, now as a deliberate
      rejection with a meaningful message, Continue disabled, and a working
      "Validate again" retry.
-  3. A truncated image (declares the full volume, contains 100 KB) —
+  4. A truncated image (declares the full volume, contains 100 KB) —
      caught by the volume-size-vs-file-size check.
 
 Honest scope: this probe does NOT click Continue (that would import the
@@ -32,8 +35,9 @@ from iso_fixtures import build_malformed_iso, build_truncated_iso, build_win7_li
 
 BASE = "http://localhost:4173"
 FIXTURE_DIR = "/tmp/iso-fixtures"
-BIG_ISO = f"{FIXTURE_DIR}/win7_sp1_x64_3.11gib.iso"
+BIG_ISO = f"{FIXTURE_DIR}/win7_udf_3.11gib.iso"  # GRMCULXFRER shape
 BIG_SIZE = 1_630_860 * 2048  # exactly 3,340,001,280 bytes ≈ 3.11 GiB
+ISO_ONLY = f"{FIXTURE_DIR}/win7_iso_tree.iso"
 MALFORMED_ISO = f"{FIXTURE_DIR}/malformed.iso"
 TRUNCATED_ISO = f"{FIXTURE_DIR}/truncated.iso"
 
@@ -92,9 +96,10 @@ with sync_playwright() as p:
     )
 
     # ------------------------------------------------------------------
-    # Fixtures (sparse: the 3.11 GiB image occupies ~16 KB of real disk).
+    # Fixtures (sparse: the 3.11 GiB image occupies ~20 KB of real disk).
     # ------------------------------------------------------------------
-    build_win7_like_iso(BIG_ISO, BIG_SIZE, label="CLOUDEX_WIN7_PROBE")
+    build_win7_like_iso(BIG_ISO, BIG_SIZE, label="GRMCULXFRER_EN_DVD", udf=True, iso_tree=False)
+    build_win7_like_iso(ISO_ONLY, 512 * 2048, label="CLOUDEX_ISO_TREE", udf=False, iso_tree=True)
     build_malformed_iso(MALFORMED_ISO)
     build_truncated_iso(TRUNCATED_ISO, BIG_SIZE, 100_000)
 
@@ -104,32 +109,37 @@ with sync_playwright() as p:
     page.wait_for_selector(".dropzone", timeout=15_000)
 
     # ------------------------------------------------------------------
-    # 1. The 3.11 GiB Windows-7-shaped media validates, via the Rust WASM
-    #    engine, without reading the whole file.
+    # 1. The 3.11 GiB UDF media (real Windows 7 retail shape) validates via
+    #    the Rust WASM engine + the UDF fallback, without reading the file.
     # ------------------------------------------------------------------
     started = time.monotonic()
     pick(page, BIG_ISO)
     page.wait_for_selector(".iso-report.ok", timeout=60_000)
     elapsed = time.monotonic() - started
     check(
-        "3.11 GiB media validates quickly (streamed reads, no full load)",
+        "3.11 GiB UDF media validates quickly (streamed reads, no full load)",
         elapsed < 25,
         f"{elapsed:.2f}s for {BIG_SIZE:,} bytes",
     )
 
     text = report_text(page)
     check("the Rust WASM engine answered", "validator: rust-wasm" in text, text.splitlines()[0])
-    check("ISO 9660 detected with the volume label", "CLOUDEX_WIN7_PROBE" in text and "ISO 9660 file system" in text)
+    check("ISO 9660 detected with the volume label", "GRMCULXFRER_EN_DVD" in text and "ISO 9660 file system" in text)
     check("volume size matches the file (3.11 GiB)", "3.11 GiB" in text and "Volume size matches the file" in text)
     check("El Torito boot record passes", "El Torito boot record" in text and "no emulation" in text)
-    check("BOOTMGR entry found", "BOOTMGR" in text and "406,720" in text)
-    check("BOOT/BCD entry found", "BOOT/BCD" in text)
     check(
-        "INSTALL.WIM payload reported at ~2.75 GiB",
-        "2.75 GiB" in text or "2.95 GB" in text,
+        "installer files located in the UDF file system",
+        "Windows installer files" in text and "UDF" in text,
     )
-    check("BOOT.WIM payload reported", "BOOT.WIM" in text)
+    check("BOOTMGR entry found", "BOOTMGR" in text and "406,720" in text)
+    check("BOOT/BCD entry found", "BOOT/BCD" in text and "262,144" in text)
+    check("INSTALL.WIM payload reported at ~2.75 GiB", "2.75 GiB" in text)
+    check("BOOT.WIM payload reported", "BOOT.WIM" in text and "162 MiB" in text)
     check("success verdict shown", page.locator(".iso-verdict.ok").count() == 1)
+    check(
+        "verdict mentions the UDF file system",
+        "UDF file system" in page.locator(".iso-verdict.ok").inner_text(),
+    )
     check(
         "every individual check passes",
         page.locator(".check-list li.fail").count() == 0,
@@ -141,11 +151,26 @@ with sync_playwright() as p:
     check("disk-capacity options appear", page.locator(".win7-options").count() == 1)
     check(
         "the selected ISO is preserved in the dropzone",
-        "win7_sp1_x64_3.11gib.iso" in page.locator(".dropzone").inner_text(),
+        "win7_udf_3.11gib.iso" in page.locator(".dropzone").inner_text(),
     )
 
     # ------------------------------------------------------------------
-    # 2. Malformed root directory record — the user's original symptom is
+    # 2. Classic ISO 9660 media (files in the ISO tree itself) still
+    #    validates through the pure ISO 9660 path.
+    # ------------------------------------------------------------------
+    pick(page, ISO_ONLY)
+    page.wait_for_selector(".iso-report.ok", timeout=30_000)
+    iso_text = report_text(page)
+    check("pure ISO 9660 media validates", page.locator(".check-list li.fail").count() == 0)
+    check(
+        "its files are reported as found in the ISO 9660 file system",
+        "found in the ISO 9660 file system" in iso_text,
+        next((l for l in iso_text.splitlines() if "file system" in l), "")[:100],
+    )
+    check("Continue stays enabled for the classic media", continue_btn.is_enabled())
+
+    # ------------------------------------------------------------------
+    # 3. Malformed root directory record — the user's original symptom is
     #    now a deliberate, meaningful rejection.
     # ------------------------------------------------------------------
     pick(page, MALFORMED_ISO)
@@ -168,7 +193,7 @@ with sync_playwright() as p:
     check("re-validating the same file still fails", continue_btn.is_disabled())
 
     # ------------------------------------------------------------------
-    # 3. Truncated media — caught by the volume-size check.
+    # 4. Truncated media — caught by the volume-size check.
     # ------------------------------------------------------------------
     pick(page, TRUNCATED_ISO)
     page.wait_for_selector(".iso-report.bad", timeout=30_000)
@@ -180,7 +205,7 @@ with sync_playwright() as p:
     check("Continue stays disabled for truncated media", continue_btn.is_disabled())
 
     # ------------------------------------------------------------------
-    # 4. Recovery — picking the good media again re-enables everything.
+    # 5. Recovery — picking the good media again re-enables everything.
     # ------------------------------------------------------------------
     pick(page, BIG_ISO)
     page.wait_for_selector(".iso-report.ok", timeout=60_000)

@@ -335,7 +335,8 @@ export function Win7SetupPage(): JSX.Element {
               <div className={`iso-report ${isoReport.isWindows7Media ? "ok" : "bad"}`}>
                 {isoReport.isWindows7Media ? (
                   <p className="iso-verdict ok" role="status">
-                    ✓ Valid Windows 7 installation media — ISO 9660{isoReport.hasElTorito ? " + El Torito boot record" : ""},
+                    ✓ Valid Windows 7 installation media — ISO 9660{isoReport.hasElTorito ? " + El Torito boot record" : ""}
+                    {isoReport.fileLayer === "UDF" ? " + UDF file system" : ""},
                     bootable installer payload detected. Ready to continue.
                   </p>
                 ) : isoReport.error ? (
@@ -365,7 +366,7 @@ export function Win7SetupPage(): JSX.Element {
               <ul className="check-list requirements">
                 <li><strong>Windows 7 SP1</strong> — install media with Service Pack 1 (x64 or x86).</li>
                 <li><strong>Bootable ISO image</strong> — El Torito boot record; not a folder of copied files.</li>
-                <li><strong>Valid structure</strong> — ISO 9660 with the Windows installer payload.</li>
+                <li><strong>Valid structure</strong> — ISO 9660 or UDF file system with the Windows installer payload.</li>
                 <li><strong>Enough free storage</strong> — the ISO is copied into browser storage first.</li>
                 <li><strong>Your own Windows license</strong> — Cloudex-OS ships no Microsoft software.</li>
               </ul>

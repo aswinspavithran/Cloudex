@@ -586,3 +586,229 @@ fn probes_disk_layouts() {
     let probe = probe_disk(&gpt);
     assert_eq!(probe.layout(), "gpt");
 }
+
+// ---------------------------------------------------------------------------
+// 7. UDF — the file system Windows 7/8/10 installation media actually uses.
+//    Fixture: tests/fixtures/win7_udf_like.iso (pycdlib-generated, verified
+//    by pycdlib's own UDF reader). Note its ISO 9660 bridge tree DOES list
+//    the files; the browser fixture in scripts/iso_fixtures.py covers the
+//    empty-bridge shape, which is what real Windows 7 media carries.
+// ---------------------------------------------------------------------------
+
+use cloudex_browser_bridge::{
+    find_udf_entry, parse_udf_anchor, parse_udf_fsd, parse_udf_file_entry,
+    parse_udf_volume_descriptors,
+};
+
+const UDF_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/win7_udf_like.iso");
+
+#[test]
+fn walks_the_full_udf_chain_of_real_media() {
+    let iso = std::fs::read(UDF_FIXTURE).expect("UDF fixture present");
+    let sector = |lba: u32| -> Vec<u8> { iso[lba as usize * 2048..(lba as usize + 1) * 2048].to_vec() };
+
+    // Anchor at volume sector 256 → main volume descriptor sequence.
+    let anchor = parse_udf_anchor(&sector(256));
+    assert!(anchor.found(), "anchor: {}", anchor.error());
+    assert_eq!(anchor.vds_lba(), 32);
+    assert_eq!(anchor.vds_len(), 32_768);
+
+    // Volume descriptors → FSD location + partition base.
+    let vds = iso[anchor.vds_lba() as usize * 2048
+        ..(anchor.vds_lba() as usize * 2048 + anchor.vds_len() as usize)]
+        .to_vec();
+    let vol = parse_udf_volume_descriptors(&vds);
+    assert!(vol.ok(), "volume: {}", vol.error());
+    assert_eq!(vol.logical_block_size(), 2048);
+    assert_eq!(vol.partition_maps(), 1);
+    assert_eq!(vol.fsd_partition(), 0);
+    assert_eq!(vol.fsd_lba(), 0);
+    assert_eq!(vol.partition_start(), 257);
+
+    // FSD → root directory ICB.
+    let fsd = parse_udf_fsd(&sector(vol.partition_start() + vol.fsd_lba()));
+    assert!(fsd.ok(), "fsd: {}", fsd.error());
+    assert_eq!(fsd.root_partition(), 0);
+
+    // Root File Entry → directory extents.
+    let root_fe = parse_udf_file_entry(&sector(vol.partition_start() + fsd.root_lba()));
+    assert!(root_fe.ok(), "root fe: {}", root_fe.error());
+    assert!(root_fe.is_dir());
+
+    let dir_bytes = if root_fe.ad_type() == 3 {
+        root_fe.embedded_bytes()
+    } else {
+        let mut buf = Vec::new();
+        for i in 0..root_fe.extent_count() {
+            let len = root_fe.extent_len(i) as usize;
+            let start = (vol.partition_start() + root_fe.extent_lba(i)) as usize * 2048;
+            buf.extend_from_slice(&iso[start..start + len]);
+        }
+        buf
+    };
+
+    // Windows 7 media entries in the UDF root.
+    let bootmgr = find_udf_entry(&dir_bytes, "bootmgr");
+    assert!(bootmgr.found(), "BOOTMGR must be found in the UDF root");
+    assert!(!bootmgr.is_dir());
+    assert_eq!(bootmgr.partition(), 0);
+
+    let boot_dir = find_udf_entry(&dir_bytes, "BOOT");
+    assert!(boot_dir.found() && boot_dir.is_dir());
+    let sources_dir = find_udf_entry(&dir_bytes, "sources");
+    assert!(sources_dir.found() && sources_dir.is_dir());
+
+    // File sizes come from the File Entries' Information Length.
+    let bootmgr_fe = parse_udf_file_entry(&sector(vol.partition_start() + bootmgr.lba()));
+    assert!(bootmgr_fe.ok());
+    assert_eq!(bootmgr_fe.info_len(), 1_000);
+    assert!(!bootmgr_fe.is_dir());
+
+    // Walk BOOT → BCD.
+    let boot_fe = parse_udf_file_entry(&sector(vol.partition_start() + boot_dir.lba()));
+    assert!(boot_fe.ok() && boot_fe.is_dir());
+    let boot_content = if boot_fe.ad_type() == 3 {
+        boot_fe.embedded_bytes()
+    } else {
+        let mut buf = Vec::new();
+        for i in 0..boot_fe.extent_count() {
+            let len = boot_fe.extent_len(i) as usize;
+            let start = (vol.partition_start() + boot_fe.extent_lba(i)) as usize * 2048;
+            buf.extend_from_slice(&iso[start..start + len]);
+        }
+        buf
+    };
+    let bcd = find_udf_entry(&boot_content, "bcd");
+    assert!(bcd.found());
+    let bcd_fe = parse_udf_file_entry(&sector(vol.partition_start() + bcd.lba()));
+    assert_eq!(bcd_fe.info_len(), 512);
+
+    // Walk SOURCES → BOOT.WIM + INSTALL.WIM.
+    let sources_fe = parse_udf_file_entry(&sector(vol.partition_start() + sources_dir.lba()));
+    assert!(sources_fe.ok() && sources_fe.is_dir());
+    let sources_content = if sources_fe.ad_type() == 3 {
+        sources_fe.embedded_bytes()
+    } else {
+        let mut buf = Vec::new();
+        for i in 0..sources_fe.extent_count() {
+            let len = sources_fe.extent_len(i) as usize;
+            let start = (vol.partition_start() + sources_fe.extent_lba(i)) as usize * 2048;
+            buf.extend_from_slice(&iso[start..start + len]);
+        }
+        buf
+    };
+    let install = find_udf_entry(&sources_content, "install.wim");
+    assert!(install.found());
+    let install_fe = parse_udf_file_entry(&sector(vol.partition_start() + install.lba()));
+    assert_eq!(install_fe.info_len(), 8_192);
+    let boot_wim = find_udf_entry(&sources_content, "boot.wim");
+    assert!(boot_wim.found());
+    let boot_wim_fe = parse_udf_file_entry(&sector(vol.partition_start() + boot_wim.lba()));
+    assert_eq!(boot_wim_fe.info_len(), 4_096);
+}
+
+#[test]
+fn udf_anchor_rejects_non_anchor_sectors() {
+    let info = parse_udf_anchor(&[0u8; 2048]);
+    assert!(!info.found());
+    assert!(info.error().contains("no UDF anchor"));
+
+    let info = parse_udf_anchor(&[0u8; 512]); // too short
+    assert!(!info.found());
+    assert!(info.error().contains("too short"));
+}
+
+#[test]
+fn udf_volume_rejects_missing_or_unsupported_structures() {
+    // Empty sequence: no descriptors at all.
+    let info = parse_udf_volume_descriptors(&[0u8; 4096]);
+    assert!(!info.ok());
+    assert!(info.error().contains("no UDF logical volume descriptor"));
+
+    // Non-2048 logical block size.
+    let mut sector = vec![0u8; 2048];
+    sector[0..2].copy_from_slice(&6u16.to_le_bytes()); // LVD tag
+    sector[212..216].copy_from_slice(&512u32.to_le_bytes());
+    let info = parse_udf_volume_descriptors(&sector);
+    assert!(!info.ok());
+    assert!(info.error().contains("only 2048-byte media"));
+
+    // A type-2 (metadata) partition map — UDF 2.50 — is an honest error.
+    let mut sector = vec![0u8; 2048];
+    sector[0..2].copy_from_slice(&6u16.to_le_bytes()); // LVD tag
+    sector[212..216].copy_from_slice(&2048u32.to_le_bytes());
+    sector[264..268].copy_from_slice(&64u32.to_le_bytes()); // map table length
+    sector[268..272].copy_from_slice(&1u32.to_le_bytes()); // one map
+    sector[440] = 2; // type 2: metadata partition map
+    sector[441] = 64;
+    let info = parse_udf_volume_descriptors(&sector);
+    assert!(!info.ok());
+    assert!(info.error().contains("unsupported partition map type 2"));
+}
+
+#[test]
+fn udf_file_entry_rejects_extended_entries() {
+    let mut sector = vec![0u8; 2048];
+    sector[0..2].copy_from_slice(&266u16.to_le_bytes()); // Extended FE
+    let info = parse_udf_file_entry(&sector);
+    assert!(!info.ok());
+    assert!(info.error().contains("extended file entries"));
+}
+
+#[test]
+fn udf_finds_entries_with_utf16_and_latin1_names() {
+    // Hand-build a directory content: a parent FID, a latin-1 named entry
+    // and a UTF-16BE named entry, padded to 4-byte boundaries.
+    fn fid(name: Option<&str>, is_dir: bool, lbn: u32) -> Vec<u8> {
+        let name_bytes: Vec<u8> = match name {
+            None => Vec::new(),
+            Some(n) if n.chars().all(|c| (c as u32) < 0x100) && n.len() <= 15 => {
+                let mut v = vec![0x08]; // one byte per character
+                v.extend(n.bytes());
+                v
+            }
+            Some(n) => {
+                let mut v = vec![0x10]; // UTF-16BE
+                for c in n.chars() {
+                    v.extend_from_slice(&(c as u16).to_be_bytes());
+                }
+                v
+            }
+        };
+        let mut fid = vec![0u8; 38];
+        fid[0..2].copy_from_slice(&257u16.to_le_bytes()); // tag
+        fid[16..18].copy_from_slice(&1u16.to_le_bytes()); // version
+        fid[18] = if name.is_none() { 0x08 } else if is_dir { 0x02 } else { 0x00 };
+        fid[19] = name_bytes.len() as u8;
+        fid[24..28].copy_from_slice(&lbn.to_le_bytes());
+        fid[28..30].copy_from_slice(&0u16.to_le_bytes()); // partition 0
+        fid[36..38].copy_from_slice(&0u16.to_le_bytes()); // no impl use
+        fid.extend_from_slice(&name_bytes);
+        while fid.len() % 4 != 0 {
+            fid.push(0);
+        }
+        fid
+    }
+
+    let mut dir = Vec::new();
+    dir.extend(fid(None, true, 2));
+    dir.extend(fid(Some("BOOTMGR"), false, 30));
+    dir.extend(fid(Some("SÜRSES"), true, 31)); // needs UTF-16BE
+    dir.extend(fid(Some("BOOT"), true, 22));
+    dir.extend(vec![0u8; 64]); // padding
+
+    let bootmgr = find_udf_entry(&dir, "bootmgr");
+    assert!(bootmgr.found());
+    assert!(!bootmgr.is_dir());
+    assert_eq!(bootmgr.lba(), 30);
+
+    // Case-insensitive + UTF-16BE decoding.
+    let sources = find_udf_entry(&dir, "sürses");
+    assert!(sources.found(), "UTF-16BE names must decode and match");
+    assert!(sources.is_dir());
+
+    let boot = find_udf_entry(&dir, "Boot");
+    assert!(boot.found() && boot.is_dir());
+
+    assert!(!find_udf_entry(&dir, "install.wim").found());
+}

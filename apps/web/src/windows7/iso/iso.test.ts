@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadValidatorWasm } from "./validatorWasm";
-import { findDirEntryTS, parseBootCatalogTS, parsePvdTS, validateWindows7Iso } from "./iso";
+import {
+  findDirEntryTS,
+  findUdfEntryTS,
+  parseBootCatalogTS,
+  parsePvdTS,
+  parseUdfAnchorTS,
+  parseUdfFileEntryTS,
+  parseUdfFsdTS,
+  parseUdfVolumeDescriptorsTS,
+  validateWindows7Iso,
+} from "./iso";
 
 vi.mock("./validatorWasm", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./validatorWasm")>();
@@ -463,6 +473,7 @@ describe("validateWindows7Iso (staged, over a File)", () => {
       "boot-bcd",
       "install-wim",
       "boot-wim",
+      "file-layer",
     ]);
     for (const check of report.checks) {
       expect(check.pass, `${check.id}: ${check.detail}`).toBe(true);
@@ -509,5 +520,323 @@ describe("validateWindows7Iso (staged, over a File)", () => {
     expect(report.error).toContain("truncated");
     const volume = report.checks.find((c) => c.id === "volume");
     expect(volume?.pass).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// UDF — Windows 7 retail media carries its files in the UDF file system with
+// an EMPTY ISO 9660 bridge tree. Hand-built fixture (the parsers do not
+// check tag CRCs, so only structure is populated).
+// ---------------------------------------------------------------------------
+
+const UDF = {
+  isoBlocks: 300, // total file size in sectors
+  partStart: 257, // partition-relative LBN 0 == absolute sector 257
+  fsd: 257,
+  rootFe: 258,
+  rootFid: 259,
+  bootFe: 260,
+  bootFid: 261,
+  sourcesFe: 262,
+  sourcesFid: 263,
+  bootmgrFe: 264,
+  bcdFe: 265,
+  installWimFe: 266,
+  bootWimFe: 267,
+};
+
+function udfDescriptor(tag: number, sector = ISO_BLOCK): Uint8Array {
+  const d = new Uint8Array(sector);
+  new DataView(d.buffer).setUint16(0, tag, true);
+  d[2] = 2; // descriptor version
+  return d;
+}
+
+/** One UDF File Identifier Descriptor, padded to a 4-byte boundary. */
+function udfFid(name: string | null, isDir: boolean, icbLbn: number): Uint8Array {
+  let nameBytes = new Uint8Array(0);
+  if (name !== null) {
+    nameBytes = new Uint8Array(1 + name.length);
+    nameBytes[0] = 0x08; // one byte per character
+    for (let i = 0; i < name.length; i += 1) nameBytes[i + 1] = name.charCodeAt(i);
+  }
+  const fid = new Uint8Array(38 + nameBytes.length);
+  new DataView(fid.buffer).setUint16(0, 257, true);
+  new DataView(fid.buffer).setUint16(16, 1, true); // file version number
+  fid[18] = name === null ? 0x08 : isDir ? 0x02 : 0x00; // characteristics
+  fid[19] = nameBytes.length;
+  new DataView(fid.buffer).setUint32(24, icbLbn, true); // ICB LBN
+  new DataView(fid.buffer).setUint16(28, 0, true); // partition 0
+  fid.set(nameBytes, 38);
+  const padded = new Uint8Array((fid.length + 3) & ~3);
+  padded.set(fid);
+  return padded;
+}
+
+function udfFileEntry(opts: { isDir: boolean; infoLen: number; dirLbn?: number }): Uint8Array {
+  const fe = udfDescriptor(261);
+  const v = new DataView(fe.buffer);
+  fe[16 + 11] = opts.isDir ? 4 : 5; // ICB tag file type
+  v.setUint16(16 + 18, 0, true); // flags: short_ad allocation descriptors
+  v.setBigUint64(56, BigInt(opts.infoLen), true); // information length
+  if (opts.dirLbn !== undefined) {
+    v.setUint32(172, 8, true); // one 8-byte short_ad
+    v.setUint32(176, 2048, true); // extent length
+    v.setUint32(180, opts.dirLbn, true); // extent LBN
+  }
+  return fe;
+}
+
+function buildUdfBridgeIso(): Uint8Array {
+  const iso = new Uint8Array(UDF.isoBlocks * ISO_BLOCK);
+  const place = (buf: Uint8Array, lba: number) => iso.set(buf, lba * ISO_BLOCK);
+  const setU16 = (buf: Uint8Array, off: number, v: number, le = true) =>
+    new DataView(buf.buffer).setUint16(off, v, le);
+  const setU32 = (buf: Uint8Array, off: number, v: number, le = true) =>
+    new DataView(buf.buffer).setUint32(off, v, le);
+
+  // --- ISO 9660 layer: descriptors + El Torito + an EMPTY root tree. ---
+  const isoDescriptor = (kind: number): Uint8Array => {
+    const d = new Uint8Array(ISO_BLOCK);
+    d[0] = kind;
+    d.set([0x43, 0x44, 0x30, 0x30, 0x31], 1); // "CD001"
+    d[6] = 1;
+    return d;
+  };
+  const pvd = isoDescriptor(1);
+  const volId = new Array(32).fill(0x20);
+  const label = "GRMCULXFRER_EN_DVD";
+  for (let i = 0; i < label.length; i += 1) volId[i] = label.charCodeAt(i);
+  pvd.set(new Uint8Array(volId), 40);
+  setU32(pvd, 80, UDF.isoBlocks);
+  setU32(pvd, 84, UDF.isoBlocks, false); // big-endian copy
+  setU16(pvd, 120, 1); setU16(pvd, 122, 1, false);
+  setU16(pvd, 124, 1); setU16(pvd, 126, 1, false);
+  setU16(pvd, 128, 2048); setU16(pvd, 130, 2048, false);
+  setU32(pvd, 132, 10); setU32(pvd, 136, 10, false);
+  // Root record at 156: an empty directory (dot + parent only).
+  const rootRec = dirRecord("\0", 26, ISO_BLOCK, true);
+  pvd.set(rootRec, 156);
+  place(pvd, 16);
+
+  const br = isoDescriptor(0);
+  br.set(new TextEncoder().encode("EL TORITO SPECIFICATION".padEnd(32)), 7);
+  setU32(br, 71, 19);
+  place(br, 17);
+  place(isoDescriptor(255), 18);
+
+  const cat = new Uint8Array(ISO_BLOCK);
+  cat[0] = 0x01;
+  cat.set(new TextEncoder().encode("CLOUDEX TEST CATALOG".padEnd(24)), 4);
+  cat[30] = 0x55;
+  cat[31] = 0xaa;
+  cat[32] = 0x88;
+  setU16(cat, 38, 8);
+  setU32(cat, 40, UDF.bootmgrFe);
+  place(cat, 19);
+
+  const emptyRoot = new Uint8Array(ISO_BLOCK);
+  emptyRoot.set(dirRecord("\0", 26, ISO_BLOCK, true), 0);
+  emptyRoot.set(dirRecord("\x01", 26, ISO_BLOCK, true), 34);
+  place(emptyRoot, 26); // the empty ISO 9660 bridge tree
+
+  // --- UDF layer. ---
+  // LVD (tag 6) at 32: FSD at partition LBN 0, one type-1 partition map.
+  const lvd = udfDescriptor(6);
+  setU32(lvd, 212, 2048); // logical block size
+  setU32(lvd, 248, 2048); // FSD long_ad extent length
+  setU32(lvd, 252, 0); // FSD LBN (partition-relative)
+  setU16(lvd, 256, 0); // partition reference
+  setU32(lvd, 264, 6); // map table length
+  setU32(lvd, 268, 1); // one partition map
+  lvd[440] = 1; // type 1
+  lvd[441] = 6; // length
+  setU16(lvd, 442, 1); // volume sequence number
+  setU16(lvd, 444, 0); // partition number 0
+  place(lvd, 32);
+
+  const pd = udfDescriptor(5);
+  setU16(pd, 22, 0); // partition number
+  setU32(pd, 188, UDF.partStart); // partition starting location
+  setU32(pd, 192, UDF.isoBlocks - UDF.partStart); // partition length
+  place(pd, 33);
+  place(udfDescriptor(8), 34); // terminating descriptor
+
+  // Anchor (tag 2) at volume sector 256: main VDS = 3 sectors at 32.
+  const anchor = udfDescriptor(2);
+  setU32(anchor, 16, 3 * ISO_BLOCK);
+  setU32(anchor, 20, 32);
+  place(anchor, 256);
+
+  // File Set Descriptor (tag 256) at partition LBN 0: root ICB at LBN 1.
+  const fsd = udfDescriptor(256);
+  setU32(fsd, 400, 2048); // root ICB extent length
+  setU32(fsd, 404, 1); // root ICB LBN
+  setU16(fsd, 408, 0); // partition reference
+  place(fsd, UDF.fsd);
+
+  // Root directory: FE at LBN 1, FIDs at LBN 2.
+  place(
+    udfFileEntry({ isDir: true, infoLen: ISO_BLOCK, dirLbn: UDF.rootFid - UDF.partStart }),
+    UDF.rootFe,
+  );
+  let root = new Uint8Array(ISO_BLOCK);
+  let pos = 0;
+  for (const [name, isDir, lbn] of [
+    [null, true, UDF.rootFe - UDF.partStart],
+    ["BOOTMGR", false, UDF.bootmgrFe - UDF.partStart],
+    ["BOOT", true, UDF.bootFe - UDF.partStart],
+    ["SOURCES", true, UDF.sourcesFe - UDF.partStart],
+  ] as const) {
+    const f = udfFid(name, isDir, lbn);
+    root.set(f, pos);
+    pos += f.length;
+  }
+  place(root, UDF.rootFid);
+
+  place(
+    udfFileEntry({ isDir: true, infoLen: ISO_BLOCK, dirLbn: UDF.bootFid - UDF.partStart }),
+    UDF.bootFe,
+  );
+  let boot = new Uint8Array(ISO_BLOCK);
+  boot.set(udfFid(null, true, UDF.bootFe - UDF.partStart), 0);
+  boot.set(udfFid("BCD", false, UDF.bcdFe - UDF.partStart), 40);
+  place(boot, UDF.bootFid);
+
+  place(
+    udfFileEntry({
+      isDir: true,
+      infoLen: ISO_BLOCK,
+      dirLbn: UDF.sourcesFid - UDF.partStart,
+    }),
+    UDF.sourcesFe,
+  );
+  let sources = new Uint8Array(ISO_BLOCK);
+  pos = 0;
+  for (const [name, lbn] of [
+    ["INSTALL.WIM", UDF.installWimFe - UDF.partStart],
+    ["BOOT.WIM", UDF.bootWimFe - UDF.partStart],
+  ] as const) {
+    const f = udfFid(name, false, lbn);
+    sources.set(f, pos);
+    pos += f.length;
+  }
+  place(sources, UDF.sourcesFid);
+
+  place(udfFileEntry({ isDir: false, infoLen: 406_720 }), UDF.bootmgrFe);
+  place(udfFileEntry({ isDir: false, infoLen: 262_144 }), UDF.bcdFe);
+  place(udfFileEntry({ isDir: false, infoLen: 2_331_000_000 }), UDF.installWimFe);
+  place(udfFileEntry({ isDir: false, infoLen: 170_000_000 }), UDF.bootWimFe);
+
+  return iso;
+}
+
+describe("UDF pure parsers (TS fallback)", () => {
+  it("parses the anchor and volume descriptors", () => {
+    const iso = buildUdfBridgeIso();
+    const sector = (lba: number) => iso.subarray(lba * ISO_BLOCK, (lba + 1) * ISO_BLOCK);
+
+    const anchor = parseUdfAnchorTS(sector(256));
+    expect(anchor.found).toBe(true);
+    expect(anchor.vdsLba).toBe(32);
+    expect(anchor.vdsLen).toBe(3 * ISO_BLOCK);
+
+    const vol = parseUdfVolumeDescriptorsTS(
+      iso.subarray(32 * ISO_BLOCK, 35 * ISO_BLOCK),
+    );
+    expect(vol.ok).toBe(true);
+    expect(vol.logicalBlockSize).toBe(2048);
+    expect(vol.fsdLba).toBe(0);
+    expect(vol.fsdPartition).toBe(0);
+    expect(vol.partitionStart).toBe(UDF.partStart);
+    expect(vol.partitionMaps).toBe(1);
+
+    const fsd = parseUdfFsdTS(sector(vol.partitionStart + vol.fsdLba));
+    expect(fsd.ok).toBe(true);
+    expect(fsd.rootLba).toBe(UDF.rootFe - UDF.partStart);
+    expect(fsd.rootPartition).toBe(0);
+
+    const rootFe = parseUdfFileEntryTS(sector(vol.partitionStart + fsd.rootLba));
+    expect(rootFe.ok).toBe(true);
+    expect(rootFe.isDir).toBe(true);
+    expect(rootFe.extents).toEqual([{ len: 2048, lba: UDF.rootFid - UDF.partStart }]);
+
+    const root = sector(UDF.rootFid);
+    expect(findUdfEntryTS(root, "bootmgr").found).toBe(true);
+    expect(findUdfEntryTS(root, "sources").isDir).toBe(true);
+    expect(findUdfEntryTS(root, "install.wim").found).toBe(false);
+  });
+
+  it("rejects non-anchor sectors and unsupported volumes", () => {
+    expect(parseUdfAnchorTS(new Uint8Array(2048)).found).toBe(false);
+    expect(parseUdfAnchorTS(new Uint8Array(512)).error).toBe("anchor sector too short");
+
+    const bad = parseUdfVolumeDescriptorsTS(new Uint8Array(4096));
+    expect(bad.error).toBe("no UDF logical volume descriptor found");
+
+    const lvd = udfDescriptor(6);
+    new DataView(lvd.buffer).setUint32(212, 512, true);
+    expect(parseUdfVolumeDescriptorsTS(lvd).error).toContain("only 2048-byte media");
+
+    const meta = udfDescriptor(6);
+    const v = new DataView(meta.buffer);
+    v.setUint32(212, 2048, true);
+    v.setUint32(268, 1, true);
+    meta[440] = 2; // metadata partition map
+    expect(parseUdfVolumeDescriptorsTS(meta).error).toContain("unsupported partition map type 2");
+  });
+
+  it("decodes latin-1 and UTF-16BE identifiers case-insensitively", () => {
+    const utf16Fid = (lbn: number): Uint8Array => {
+      // "BCD" in UTF-16BE: comp id 16 + 00 42 00 43 00 44.
+      const fid = new Uint8Array(48);
+      const v = new DataView(fid.buffer);
+      v.setUint16(0, 257, true);
+      v.setUint16(16, 1, true);
+      fid[19] = 7;
+      v.setUint32(24, lbn, true);
+      fid.set([16, 0x00, 0x42, 0x00, 0x43, 0x00, 0x44], 38);
+      return fid;
+    };
+    const dir = new Uint8Array(128);
+    dir.set(utf16Fid(42), 0);
+    dir.set(udfFid("boo", true, 43), 48);
+    expect(findUdfEntryTS(dir, "bcd").lba).toBe(42);
+    expect(findUdfEntryTS(dir, "BOO").isDir).toBe(true);
+    expect(findUdfEntryTS(dir, "missing").found).toBe(false);
+  });
+});
+
+describe("validateWindows7Iso with a UDF-only bridge (real Windows 7 shape)", () => {
+  afterEach(() => {
+    vi.mocked(loadValidatorWasm).mockReset();
+  });
+
+  it("falls back to UDF when the ISO 9660 tree is empty", async () => {
+    vi.mocked(loadValidatorWasm).mockResolvedValue(null);
+    const file = fileFromParts([buildUdfBridgeIso()], "GRMCULXFRER_EN_DVD.iso");
+    const report = await validateWindows7Iso(file);
+    if (!report.isWindows7Media) {
+      console.log("DBG error:", report.error, "| layer:", report.fileLayer);
+      for (const c of report.checks) console.log("DBG  ", c.pass ? "PASS" : "FAIL", c.id, c.detail.slice(0, 80));
+    }
+    expect(report.engine).toBe("typescript");
+    expect(report.isIso).toBe(true);
+    expect(report.volumeLabel).toBe("GRMCULXFRER_EN_DVD");
+    expect(report.isWindows7Media).toBe(true);
+    expect(report.fileLayer).toBe("UDF");
+    expect(report.error).toBeNull();
+    const byId = new Map(report.checks.map((c) => [c.id, c]));
+    expect(byId.get("bootmgr")?.pass).toBe(true);
+    expect(byId.get("bootmgr")?.detail).toContain("406,720");
+    expect(byId.get("boot-bcd")?.pass).toBe(true);
+    expect(byId.get("install-wim")?.pass).toBe(true);
+    expect(byId.get("install-wim")?.detail).toContain("2.17 GiB");
+    expect(byId.get("file-layer")?.pass).toBe(true);
+    expect(byId.get("file-layer")?.detail).toContain("UDF");
+    for (const check of report.checks) {
+      expect(check.detail).not.toContain("NaN");
+      expect(check.detail).not.toContain("undefined");
+    }
   });
 });

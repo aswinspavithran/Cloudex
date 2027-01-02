@@ -456,6 +456,558 @@ pub fn parse_boot_catalog(bytes: &[u8]) -> BootCatalogInfo {
 }
 
 // ---------------------------------------------------------------------------
+// UDF (ECMA-167 / OSTA) — the file system Windows 7/8/10 media actually uses
+// ---------------------------------------------------------------------------
+
+// Windows installation media is mastered with a UDF file system; the ISO 9660
+// descriptors are present (mandatory) but their directory tree may be empty.
+// The launcher therefore falls back to this UDF layer for file lookups. The
+// staged reading protocol (browser reads sectors, Rust parses them):
+//
+//   1. `parse_udf_anchor` on sector 256 (2048 bytes)  → main VDS extent
+//   2. `parse_udf_volume_descriptors` on the VDS bytes → FSD location +
+//      partition base + logical block size
+//   3. `parse_udf_fsd` on the FSD sector              → root directory ICB
+//   4. `parse_udf_file_entry` on the root FE sector   → directory extents
+//   5. read the extents, `find_udf_entry` on them    → children ICBs
+//   6. `parse_udf_file_entry` on a child FE           → size / is_dir
+//
+// All offsets below are the ECMA-167 field positions, cross-checked against
+// pycdlib's UDF implementation and a hexdump of a pycdlib-generated image
+// (see tests/fixtures/win7_udf_like.iso). Descriptor tag CRCs and locations
+// are NOT validated: real-world writers disagree on the tag location field
+// (pycdlib writes partition-relative locations, oscdimg absolute ones), so
+// the parser walks structure only.
+
+const UDF_BLOCK: usize = 2048;
+
+fn udf_tag(bytes: &[u8]) -> u16 {
+    if bytes.len() < 2 {
+        return 0;
+    }
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+
+/// Result of [`parse_udf_anchor`].
+#[wasm_bindgen]
+pub struct UdfAnchor {
+    found: bool,
+    error: String,
+    /// Volume-relative sector of the main volume descriptor sequence.
+    vds_lba: u32,
+    /// Length of the main volume descriptor sequence, in bytes.
+    vds_len: u32,
+}
+
+#[wasm_bindgen]
+impl UdfAnchor {
+    #[wasm_bindgen(getter)]
+    pub fn found(&self) -> bool {
+        self.found
+    }
+    #[wasm_bindgen(getter)]
+    pub fn error(&self) -> String {
+        self.error.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn vds_lba(&self) -> u32 {
+        self.vds_lba
+    }
+    #[wasm_bindgen(getter)]
+    pub fn vds_len(&self) -> u32 {
+        self.vds_len
+    }
+}
+
+/// Parse the Anchor Volume Descriptor Pointer (tag 2) — the sector at
+/// volume LBA 256 of every UDF image.
+#[wasm_bindgen]
+pub fn parse_udf_anchor(sector: &[u8]) -> UdfAnchor {
+    let mut out = UdfAnchor {
+        found: false,
+        error: String::new(),
+        vds_lba: 0,
+        vds_len: 0,
+    };
+    if sector.len() < UDF_BLOCK {
+        out.error = "anchor sector too short".into();
+        return out;
+    }
+    if udf_tag(sector) != 2 {
+        out.error = format!("no UDF anchor descriptor (tag {})", udf_tag(sector));
+        return out;
+    }
+    // Main volume descriptor sequence extent: length @16, location @20.
+    let len = u32::from_le_bytes(sector[16..20].try_into().unwrap());
+    let lba = u32::from_le_bytes(sector[20..24].try_into().unwrap());
+    if len == 0 || lba == 0 || len > 1 << 20 {
+        out.error = format!("UDF anchor points at a nonsensical descriptor sequence ({len} bytes at {lba})");
+        return out;
+    }
+    out.vds_len = len;
+    out.vds_lba = lba;
+    out.found = true;
+    out
+}
+
+/// Result of [`parse_udf_volume_descriptors`].
+#[wasm_bindgen]
+pub struct UdfVolume {
+    ok: bool,
+    error: String,
+    /// Logical block size of the volume (2048 for all optical media).
+    logical_block_size: u32,
+    /// Partition-relative LBN of the File Set Descriptor.
+    fsd_lba: u32,
+    /// Partition reference number of the File Set Descriptor.
+    fsd_partition: u16,
+    /// Absolute volume sector where the referenced partition starts.
+    partition_start: u32,
+    /// Number of partition maps in the logical volume descriptor.
+    partition_maps: u32,
+}
+
+#[wasm_bindgen]
+impl UdfVolume {
+    #[wasm_bindgen(getter)]
+    pub fn ok(&self) -> bool {
+        self.ok
+    }
+    #[wasm_bindgen(getter)]
+    pub fn error(&self) -> String {
+        self.error.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn logical_block_size(&self) -> u32 {
+        self.logical_block_size
+    }
+    #[wasm_bindgen(getter)]
+    pub fn fsd_lba(&self) -> u32 {
+        self.fsd_lba
+    }
+    #[wasm_bindgen(getter)]
+    pub fn fsd_partition(&self) -> u16 {
+        self.fsd_partition
+    }
+    #[wasm_bindgen(getter)]
+    pub fn partition_start(&self) -> u32 {
+        self.partition_start
+    }
+    #[wasm_bindgen(getter)]
+    pub fn partition_maps(&self) -> u32 {
+        self.partition_maps
+    }
+}
+
+/// Parse the main volume descriptor sequence: the Logical Volume Descriptor
+/// (tag 6 — logical block size @212, File Set Descriptor long_ad @248) and
+/// the Partition Descriptors (tag 5 — partition number @22, start @188).
+///
+/// Only type-1 partition maps (the kind every Windows installation image
+/// uses) are supported; metadata partitions (UDF ≥ 2.50 type-2 maps) are an
+/// honest error.
+#[wasm_bindgen]
+pub fn parse_udf_volume_descriptors(vds_bytes: &[u8]) -> UdfVolume {
+    let mut out = UdfVolume {
+        ok: false,
+        error: String::new(),
+        logical_block_size: 0,
+        fsd_lba: 0,
+        fsd_partition: 0,
+        partition_start: 0,
+        partition_maps: 0,
+    };
+    if vds_bytes.is_empty() || vds_bytes.len() % UDF_BLOCK != 0 {
+        out.error = "volume descriptor sequence is not whole sectors".into();
+        return out;
+    }
+
+    let mut fsd: Option<(u32, u16)> = None;
+    let mut lvd_seen = false;
+    // Partition starts, keyed by partition number.
+    let mut part_starts: Vec<(u16, u32)> = Vec::new();
+    // Partition map list (in reference order): partition number per ref.
+    let mut map_part_nums: Vec<u16> = Vec::new();
+    let mut maps_seen = false;
+
+    for sector in vds_bytes.chunks_exact(UDF_BLOCK) {
+        match udf_tag(sector) {
+            5 => {
+                // Partition Descriptor: number @22, start location @188.
+                let num = u16::from_le_bytes(sector[22..24].try_into().unwrap());
+                let start = u32::from_le_bytes(sector[188..192].try_into().unwrap());
+                if !part_starts.iter().any(|(n, _)| *n == num) {
+                    part_starts.push((num, start));
+                }
+            }
+            6 => {
+                // Logical Volume Descriptor.
+                let bs = u32::from_le_bytes(sector[212..216].try_into().unwrap());
+                if bs != UDF_BLOCK as u32 {
+                    out.error = format!("UDF logical block size is {bs}, only 2048-byte media are supported");
+                    return out;
+                }
+                out.logical_block_size = bs;
+                // Logical Volume Contents Use: long_ad @248 → the File Set
+                // Descriptor's extent length, LBN @252 and partition ref @256.
+                let lbn = u32::from_le_bytes(sector[252..256].try_into().unwrap());
+                let part = u16::from_le_bytes(sector[256..258].try_into().unwrap());
+                fsd = Some((lbn, part));
+                lvd_seen = true;
+                // Partition maps start at offset 440; map_table_length @264,
+                // number of maps @268.
+                let map_table_len = u32::from_le_bytes(sector[264..268].try_into().unwrap()) as usize;
+                let num_maps = u32::from_le_bytes(sector[268..272].try_into().unwrap());
+                if !maps_seen {
+                    let mut offset = 440usize;
+                    for _ in 0..num_maps {
+                        if offset + 2 > UDF_BLOCK {
+                            break;
+                        }
+                        let map_type = sector[offset];
+                        let map_len = sector[offset + 1] as usize;
+                        if map_type != 1 {
+                            out.error = format!(
+                                "unsupported partition map type {map_type} (only type-1 partitions are supported)"
+                            );
+                            return out;
+                        }
+                        if map_len < 6 || offset + map_len > UDF_BLOCK {
+                            out.error = "partition map is malformed".into();
+                            return out;
+                        }
+                        // Type 1 map: volume sequence number u16 @+2, partition number u16 @+4.
+                        let part_num =
+                            u16::from_le_bytes(sector[offset + 4..offset + 6].try_into().unwrap());
+                        map_part_nums.push(part_num);
+                        offset += map_len;
+                    }
+                    out.partition_maps = num_maps;
+                    maps_seen = true;
+                    let _ = map_table_len;
+                }
+            }
+            8 => break, // Terminating descriptor: end of the sequence.
+            _ => {}
+        }
+    }
+
+    if !lvd_seen || fsd.is_none() {
+        out.error = "no UDF logical volume descriptor found".into();
+        return out;
+    }
+    let (fsd_lba, fsd_part) = fsd.unwrap();
+    let part_num = match map_part_nums.get(fsd_part as usize) {
+        Some(n) => *n,
+        None => {
+            out.error = format!("partition reference {fsd_part} has no partition map");
+            return out;
+        }
+    };
+    let start = match part_starts.iter().find(|(n, _)| *n == part_num) {
+        Some((_, s)) => *s,
+        None => {
+            out.error = format!("partition {part_num} has no partition descriptor");
+            return out;
+        }
+    };
+    out.fsd_lba = fsd_lba;
+    out.fsd_partition = fsd_part;
+    out.partition_start = start;
+    out.ok = true;
+    out
+}
+
+/// Result of [`parse_udf_fsd`].
+#[wasm_bindgen]
+pub struct UdfFsd {
+    ok: bool,
+    error: String,
+    /// Partition-relative LBN of the root directory's File Entry.
+    root_lba: u32,
+    root_partition: u16,
+}
+
+#[wasm_bindgen]
+impl UdfFsd {
+    #[wasm_bindgen(getter)]
+    pub fn ok(&self) -> bool {
+        self.ok
+    }
+    #[wasm_bindgen(getter)]
+    pub fn error(&self) -> String {
+        self.error.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn root_lba(&self) -> u32 {
+        self.root_lba
+    }
+    #[wasm_bindgen(getter)]
+    pub fn root_partition(&self) -> u16 {
+        self.root_partition
+    }
+}
+
+/// Parse the File Set Descriptor (tag 256): the root directory ICB is a
+/// long_ad at offset 400 (LBN @404, partition reference @408).
+#[wasm_bindgen]
+pub fn parse_udf_fsd(bytes: &[u8]) -> UdfFsd {
+    let mut out = UdfFsd {
+        ok: false,
+        error: String::new(),
+        root_lba: 0,
+        root_partition: 0,
+    };
+    if bytes.len() < UDF_BLOCK {
+        out.error = "file set descriptor too short".into();
+        return out;
+    }
+    if udf_tag(bytes) != 256 {
+        out.error = format!("expected a file set descriptor (tag 256), found tag {}", udf_tag(bytes));
+        return out;
+    }
+    out.root_lba = u32::from_le_bytes(bytes[404..408].try_into().unwrap());
+    out.root_partition = u16::from_le_bytes(bytes[408..410].try_into().unwrap());
+    if out.root_lba == 0 {
+        out.error = "file set descriptor has an empty root directory".into();
+        return out;
+    }
+    out.ok = true;
+    out
+}
+
+/// A parsed UDF File Entry (tag 261). The allocation descriptors give the
+/// file's extents as partition-relative LBNs — or, when the AD type is
+/// "embedded", the content itself (small directories are stored inline).
+#[wasm_bindgen]
+pub struct UdfFileEntry {
+    ok: bool,
+    error: String,
+    is_dir: bool,
+    /// File size in bytes (Information Length).
+    info_len: u64,
+    /// Allocation descriptor type from the ICB tag flags (0 = short_ad,
+    /// 1 = long_ad, 3 = embedded).
+    ad_type: u32,
+    extents: Vec<(u32, u32)>,
+    embedded: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl UdfFileEntry {
+    #[wasm_bindgen(getter)]
+    pub fn ok(&self) -> bool {
+        self.ok
+    }
+    #[wasm_bindgen(getter)]
+    pub fn error(&self) -> String {
+        self.error.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn is_dir(&self) -> bool {
+        self.is_dir
+    }
+    #[wasm_bindgen(getter)]
+    pub fn info_len(&self) -> u64 {
+        self.info_len
+    }
+    #[wasm_bindgen(getter)]
+    pub fn ad_type(&self) -> u32 {
+        self.ad_type
+    }
+    #[wasm_bindgen(getter)]
+    pub fn extent_count(&self) -> u32 {
+        self.extents.len() as u32
+    }
+    /// Length in bytes of extent `i`.
+    pub fn extent_len(&self, i: u32) -> u32 {
+        self.extents.get(i as usize).map(|(l, _)| *l).unwrap_or(0)
+    }
+    /// Partition-relative LBN of extent `i`.
+    pub fn extent_lba(&self, i: u32) -> u32 {
+        self.extents.get(i as usize).map(|(_, p)| *p).unwrap_or(0)
+    }
+    #[wasm_bindgen(getter)]
+    pub fn embedded_len(&self) -> u32 {
+        self.embedded.len() as u32
+    }
+    pub fn embedded_bytes(&self) -> Vec<u8> {
+        self.embedded.clone()
+    }
+}
+
+/// Parse a File Entry (tag 261) — the kind of file structure record every
+/// UDF 1.02 (Windows media) volume uses. Extended File Entries (tag 266,
+/// UDF ≥ 2.00) are an honest error.
+#[wasm_bindgen]
+pub fn parse_udf_file_entry(bytes: &[u8]) -> UdfFileEntry {
+    let mut out = UdfFileEntry {
+        ok: false,
+        error: String::new(),
+        is_dir: false,
+        info_len: 0,
+        ad_type: 0,
+        extents: Vec::new(),
+        embedded: Vec::new(),
+    };
+    if bytes.len() < UDF_BLOCK {
+        out.error = "file entry too short".into();
+        return out;
+    }
+    let tag = udf_tag(bytes);
+    if tag == 266 {
+        out.error = "extended file entries (UDF ≥ 2.00) are not supported".into();
+        return out;
+    }
+    if tag != 261 {
+        out.error = format!("expected a file entry (tag 261), found tag {tag}");
+        return out;
+    }
+    // ICB tag @16: file type @16+11 (4 = directory, 5 = regular file),
+    // flags @16+18 (low 3 bits = allocation descriptor type).
+    let file_type = bytes[16 + 11];
+    let flags = u16::from_le_bytes(bytes[16 + 18..16 + 20].try_into().unwrap());
+    out.ad_type = (flags & 7) as u32;
+    out.is_dir = file_type == 4;
+    out.info_len = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
+    let len_extended = u32::from_le_bytes(bytes[168..172].try_into().unwrap()) as usize;
+    let len_alloc = u32::from_le_bytes(bytes[172..176].try_into().unwrap()) as usize;
+    if len_extended > UDF_BLOCK || 176 + len_extended + len_alloc > UDF_BLOCK {
+        out.error = "file entry allocation descriptors are malformed".into();
+        return out;
+    }
+
+    match out.ad_type {
+        0 | 1 => {
+            let step = if out.ad_type == 0 { 8 } else { 16 };
+            let start = 176 + len_extended;
+            let mut pos = start;
+            while pos + step <= start + len_alloc {
+                let raw = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+                let lbn = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+                let kind = raw >> 30;
+                let length = raw & 0x3FFF_FFFF;
+                // Allocation extent (kind 1) chains to more descriptors;
+                // read-only media never needs that — treat it as malformed.
+                if kind == 1 {
+                    out.error = "allocation extent chains are not supported".into();
+                    return out;
+                }
+                if kind == 0 && length > 0 {
+                    out.extents.push((length, lbn));
+                }
+                pos += step;
+            }
+        }
+        3 => {
+            // Embedded: the allocation descriptor bytes ARE the content.
+            let start = 176 + len_extended;
+            out.embedded = bytes[start..start + len_alloc].to_vec();
+        }
+        other => {
+            out.error = format!("unsupported allocation descriptor type {other}");
+            return out;
+        }
+    }
+    out.ok = true;
+    out
+}
+
+/// Result of [`find_udf_entry`].
+#[wasm_bindgen]
+pub struct UdfDirEntry {
+    found: bool,
+    /// Partition-relative LBN of the entry's file entry.
+    lba: u32,
+    partition: u16,
+    is_dir: bool,
+}
+
+#[wasm_bindgen]
+impl UdfDirEntry {
+    #[wasm_bindgen(getter)]
+    pub fn found(&self) -> bool {
+        self.found
+    }
+    #[wasm_bindgen(getter)]
+    pub fn lba(&self) -> u32 {
+        self.lba
+    }
+    #[wasm_bindgen(getter)]
+    pub fn partition(&self) -> u16 {
+        self.partition
+    }
+    #[wasm_bindgen(getter)]
+    pub fn is_dir(&self) -> bool {
+        self.is_dir
+    }
+}
+
+/// Look up `name` (case-insensitive) in a UDF directory extent — a sequence
+/// of File Identifier Descriptors (tag 257) padded to 4-byte boundaries.
+///
+/// FID layout: tag @0, file version number @16, file characteristics @18
+/// (bit 1 = directory, bit 3 = the parent entry), file identifier length
+/// @19, ICB long_ad @20 (LBN @24, partition @28), implementation-use length
+/// @36, then the identifier: a 1-byte compression ID (8 = one byte per
+/// character, 16 = UTF-16BE) followed by the name.
+#[wasm_bindgen]
+pub fn find_udf_entry(dir_bytes: &[u8], name: &str) -> UdfDirEntry {
+    let mut out = UdfDirEntry {
+        found: false,
+        lba: 0,
+        partition: 0,
+        is_dir: false,
+    };
+    let wanted = name.to_uppercase();
+    let mut pos = 0usize;
+    while pos + 38 <= dir_bytes.len() {
+        if udf_tag(&dir_bytes[pos..]) != 257 {
+            break; // Zero padding or garbage: end of the directory.
+        }
+        let version = u16::from_le_bytes(dir_bytes[pos + 16..pos + 18].try_into().unwrap());
+        if version != 1 {
+            break; // Malformed descriptor.
+        }
+        let characteristics = dir_bytes[pos + 18];
+        let name_len = dir_bytes[pos + 19] as usize;
+        let icb_lbn = u32::from_le_bytes(dir_bytes[pos + 24..pos + 28].try_into().unwrap());
+        let icb_part = u16::from_le_bytes(dir_bytes[pos + 28..pos + 30].try_into().unwrap());
+        let impl_len = u16::from_le_bytes(dir_bytes[pos + 36..pos + 38].try_into().unwrap()) as usize;
+        let name_start = pos + 38 + impl_len;
+        let name_end = name_start + name_len;
+        if name_end > dir_bytes.len() {
+            break; // Truncated descriptor.
+        }
+        let is_parent = characteristics & 0x08 != 0;
+        if name_len > 0 && !is_parent {
+            let raw = &dir_bytes[name_start..name_end];
+            let decoded = if raw[0] == 16 {
+                // UTF-16BE after the compression ID byte.
+                let units: Vec<u16> = raw[1..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                // OSTA "8": one byte per character (latin-1 compatible).
+                String::from_utf8_lossy(&raw[1..]).to_string()
+            };
+            if decoded.to_uppercase() == wanted {
+                out.found = true;
+                out.lba = icb_lbn;
+                out.partition = icb_part;
+                out.is_dir = characteristics & 0x02 != 0;
+                return out;
+            }
+        }
+        pos = name_end;
+        pos = (pos + 3) & !3; // FIDs are padded to 4-byte boundaries.
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Disk image probing (MBR / GPT)
 // ---------------------------------------------------------------------------
 

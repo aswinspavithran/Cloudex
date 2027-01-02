@@ -14,13 +14,27 @@
  *   6. the declared volume size matching the real file size (truncated
  *      downloads are caught before the emulator ever runs).
  *
+ * The installer files are looked up in the ISO 9660 tree first, then —
+ * because real Windows 7 retail media is mastered with UDF and often
+ * carries an EMPTY ISO 9660 bridge tree — in the UDF file system
+ * (anchor at sector 256, ECMA-167 descriptor walk).
+ *
  * Parsing is pure and synchronous; file reads are staged because browsers
  * only expose file content asynchronously (`File.slice` + `arrayBuffer`).
  * The primary implementation is the Rust→WASM module in
  * crates/cloudex-browser-bridge; an equivalent TypeScript fallback keeps the
  * launcher working when that artifact has not been built.
  */
-import type { ParsedBootCatalog, ParsedDirEntry, ParsedPvd } from "./validatorWasm";
+import type {
+  ParsedBootCatalog,
+  ParsedDirEntry,
+  ParsedPvd,
+  ParsedUdfAnchor,
+  ParsedUdfDirEntry,
+  ParsedUdfFileEntry,
+  ParsedUdfFsd,
+  ParsedUdfVolume,
+} from "./validatorWasm";
 import { loadValidatorWasm } from "./validatorWasm";
 
 const ISO_BLOCK = 2048;
@@ -251,6 +265,234 @@ export function parseBootCatalogTS(bytes: Uint8Array): ParsedBootCatalog {
 }
 
 // ---------------------------------------------------------------------------
+// UDF (ECMA-167 / OSTA) — pure TypeScript fallback for when the Rust→WASM
+// module is absent. Mirrors the Rust implementation exactly.
+// ---------------------------------------------------------------------------
+
+export function parseUdfAnchorTS(sector: Uint8Array): ParsedUdfAnchor {
+  const out: ParsedUdfAnchor = { found: false, error: "", vdsLba: 0, vdsLen: 0 };
+  if (sector.length < ISO_BLOCK) {
+    out.error = "anchor sector too short";
+    return out;
+  }
+  const view = new DataView(sector.buffer, sector.byteOffset, sector.byteLength);
+  if (view.getUint16(0, true) !== 2) {
+    out.error = `no UDF anchor descriptor (tag ${view.getUint16(0, true)})`;
+    return out;
+  }
+  const len = view.getUint32(16, true);
+  const lba = view.getUint32(20, true);
+  if (len === 0 || lba === 0 || len > 1 << 20) {
+    out.error = `UDF anchor points at a nonsensical descriptor sequence (${len} bytes at ${lba})`;
+    return out;
+  }
+  out.vdsLen = len;
+  out.vdsLba = lba;
+  out.found = true;
+  return out;
+}
+
+export function parseUdfVolumeDescriptorsTS(vdsBytes: Uint8Array): ParsedUdfVolume {
+  const out: ParsedUdfVolume = {
+    ok: false,
+    error: "",
+    logicalBlockSize: 0,
+    fsdLba: 0,
+    fsdPartition: 0,
+    partitionStart: 0,
+    partitionMaps: 0,
+  };
+  if (vdsBytes.length === 0 || vdsBytes.length % ISO_BLOCK !== 0) {
+    out.error = "volume descriptor sequence is not whole sectors";
+    return out;
+  }
+  const view = new DataView(vdsBytes.buffer, vdsBytes.byteOffset, vdsBytes.byteLength);
+  let fsd: { lba: number; part: number } | null = null;
+  const partStarts = new Map<number, number>();
+  const mapPartNums: number[] = [];
+  let mapsSeen = false;
+
+  for (let off = 0; off < vdsBytes.length; off += ISO_BLOCK) {
+    const tag = view.getUint16(off, true);
+    if (tag === 8) break; // terminating descriptor
+    if (tag === 5) {
+      // Partition Descriptor: number @22, start @188.
+      const num = view.getUint16(off + 22, true);
+      if (!partStarts.has(num)) partStarts.set(num, view.getUint32(off + 188, true));
+    } else if (tag === 6) {
+      const bs = view.getUint32(off + 212, true);
+      if (bs !== ISO_BLOCK) {
+        out.error = `UDF logical block size is ${bs}, only 2048-byte media are supported`;
+        return out;
+      }
+      out.logicalBlockSize = bs;
+      fsd = { lba: view.getUint32(off + 252, true), part: view.getUint16(off + 256, true) };
+      if (!mapsSeen) {
+        const numMaps = view.getUint32(off + 268, true);
+        let offset = 440;
+        for (let m = 0; m < numMaps; m += 1) {
+          if (offset + 2 > ISO_BLOCK) break;
+          const mapType = vdsBytes[off + offset];
+          const mapLen = vdsBytes[off + offset + 1];
+          if (mapType !== 1) {
+            out.error = `unsupported partition map type ${mapType} (only type-1 partitions are supported)`;
+            return out;
+          }
+          if (mapLen < 6 || offset + mapLen > ISO_BLOCK) {
+            out.error = "partition map is malformed";
+            return out;
+          }
+          mapPartNums.push(view.getUint16(off + offset + 4, true));
+          offset += mapLen;
+        }
+        out.partitionMaps = numMaps;
+        mapsSeen = true;
+      }
+    }
+  }
+  if (!fsd) {
+    out.error = "no UDF logical volume descriptor found";
+    return out;
+  }
+  const partNum = mapPartNums[fsd.part];
+  if (partNum === undefined) {
+    out.error = `partition reference ${fsd.part} has no partition map`;
+    return out;
+  }
+  const start = partStarts.get(partNum);
+  if (start === undefined) {
+    out.error = `partition ${partNum} has no partition descriptor`;
+    return out;
+  }
+  out.fsdLba = fsd.lba;
+  out.fsdPartition = fsd.part;
+  out.partitionStart = start;
+  out.ok = true;
+  return out;
+}
+
+export function parseUdfFsdTS(bytes: Uint8Array): ParsedUdfFsd {
+  const out: ParsedUdfFsd = { ok: false, error: "", rootLba: 0, rootPartition: 0 };
+  if (bytes.length < ISO_BLOCK) {
+    out.error = "file set descriptor too short";
+    return out;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tag = view.getUint16(0, true);
+  if (tag !== 256) {
+    out.error = `expected a file set descriptor (tag 256), found tag ${tag}`;
+    return out;
+  }
+  out.rootLba = view.getUint32(404, true);
+  out.rootPartition = view.getUint16(408, true);
+  if (out.rootLba === 0) {
+    out.error = "file set descriptor has an empty root directory";
+    return out;
+  }
+  out.ok = true;
+  return out;
+}
+
+export function parseUdfFileEntryTS(bytes: Uint8Array): ParsedUdfFileEntry {
+  const out: ParsedUdfFileEntry = {
+    ok: false,
+    error: "",
+    isDir: false,
+    infoLen: 0,
+    adType: 0,
+    extents: [],
+    embedded: new Uint8Array(0),
+  };
+  if (bytes.length < ISO_BLOCK) {
+    out.error = "file entry too short";
+    return out;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tag = view.getUint16(0, true);
+  if (tag === 266) {
+    out.error = "extended file entries (UDF ≥ 2.00) are not supported";
+    return out;
+  }
+  if (tag !== 261) {
+    out.error = `expected a file entry (tag 261), found tag ${tag}`;
+    return out;
+  }
+  out.isDir = bytes[16 + 11] === 4;
+  out.adType = view.getUint16(16 + 18, true) & 7;
+  out.infoLen = Number(view.getBigUint64(56, true));
+  const lenExtended = view.getUint32(168, true);
+  const lenAlloc = view.getUint32(172, true);
+  if (lenExtended > ISO_BLOCK || 176 + lenExtended + lenAlloc > ISO_BLOCK) {
+    out.error = "file entry allocation descriptors are malformed";
+    return out;
+  }
+  if (out.adType === 3) {
+    out.embedded = bytes.subarray(176 + lenExtended, 176 + lenExtended + lenAlloc);
+  } else if (out.adType === 0 || out.adType === 1) {
+    const step = out.adType === 0 ? 8 : 16;
+    const start = 176 + lenExtended;
+    for (let pos = start; pos + step <= start + lenAlloc; pos += step) {
+      const raw = view.getUint32(pos, true);
+      const lbn = view.getUint32(pos + 4, true);
+      const kind = raw >>> 30;
+      const length = raw & 0x3fffffff;
+      if (kind === 1) {
+        out.error = "allocation extent chains are not supported";
+        return out;
+      }
+      if (kind === 0 && length > 0) out.extents.push({ len: length, lba: lbn });
+    }
+  } else {
+    out.error = `unsupported allocation descriptor type ${out.adType}`;
+    return out;
+  }
+  out.ok = true;
+  return out;
+}
+
+export function findUdfEntryTS(dirBytes: Uint8Array, name: string): ParsedUdfDirEntry {
+  const out: ParsedUdfDirEntry = { found: false, lba: 0, partition: 0, isDir: false };
+  const view = new DataView(dirBytes.buffer, dirBytes.byteOffset, dirBytes.byteLength);
+  const wanted = name.toUpperCase(); // Unicode-aware, like the Rust side.
+  let pos = 0;
+  while (pos + 38 <= dirBytes.length) {
+    if (view.getUint16(pos, true) !== 257) break;
+    if (view.getUint16(pos + 16, true) !== 1) break;
+    const characteristics = dirBytes[pos + 18];
+    const nameLen = dirBytes[pos + 19];
+    const icbLbn = view.getUint32(pos + 24, true);
+    const icbPart = view.getUint16(pos + 28, true);
+    const implLen = view.getUint16(pos + 36, true);
+    const nameStart = pos + 38 + implLen;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > dirBytes.length) break;
+    const isParent = (characteristics & 0x08) !== 0;
+    if (nameLen > 0 && !isParent) {
+      const comp = dirBytes[nameStart];
+      let decoded: string;
+      if (comp === 16) {
+        let s = "";
+        for (let i = nameStart + 1; i + 1 < nameEnd; i += 2) {
+          s += String.fromCharCode((dirBytes[i] << 8) | dirBytes[i + 1]);
+        }
+        decoded = s;
+      } else {
+        decoded = new TextDecoder("latin1").decode(dirBytes.subarray(nameStart + 1, nameEnd));
+      }
+      if (decoded.toUpperCase() === wanted) {
+        out.found = true;
+        out.lba = icbLbn;
+        out.partition = icbPart;
+        out.isDir = (characteristics & 0x02) !== 0;
+        return out;
+      }
+    }
+    pos = (nameEnd + 3) & ~3;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Staged validation of a real file
 // ---------------------------------------------------------------------------
 
@@ -275,6 +517,8 @@ export interface IsoValidationReport {
   hasElTorito: boolean;
   bootable: boolean | null;
   bootMediaType: number | null;
+  /** Which file system actually carries the Windows installer files. */
+  fileLayer: "ISO 9660" | "UDF" | null;
   checks: IsoCheck[];
 }
 
@@ -299,6 +543,7 @@ export async function validateWindows7Iso(file: File): Promise<IsoValidationRepo
     hasElTorito: false,
     bootable: null,
     bootMediaType: null,
+    fileLayer: null,
     checks: [],
   };
 
@@ -351,6 +596,56 @@ export async function validateWindows7Iso(file: File): Promise<IsoValidationRepo
         };
       }
     : parseBootCatalogTS;
+  const parseUdfAnchor = wasm
+    ? (b: Uint8Array): ParsedUdfAnchor => {
+        const r = wasm.parse_udf_anchor(b);
+        return { found: r.found, error: r.error, vdsLba: r.vds_lba, vdsLen: r.vds_len };
+      }
+    : parseUdfAnchorTS;
+  const parseUdfVolume = wasm
+    ? (b: Uint8Array): ParsedUdfVolume => {
+        const r = wasm.parse_udf_volume_descriptors(b);
+        return {
+          ok: r.ok,
+          error: r.error,
+          logicalBlockSize: r.logical_block_size,
+          fsdLba: r.fsd_lba,
+          fsdPartition: r.fsd_partition,
+          partitionStart: r.partition_start,
+          partitionMaps: r.partition_maps,
+        };
+      }
+    : parseUdfVolumeDescriptorsTS;
+  const parseUdfFsd = wasm
+    ? (b: Uint8Array): ParsedUdfFsd => {
+        const r = wasm.parse_udf_fsd(b);
+        return { ok: r.ok, error: r.error, rootLba: r.root_lba, rootPartition: r.root_partition };
+      }
+    : parseUdfFsdTS;
+  const parseUdfFe = wasm
+    ? (b: Uint8Array): ParsedUdfFileEntry => {
+        const r = wasm.parse_udf_file_entry(b);
+        const extents: Array<{ len: number; lba: number }> = [];
+        for (let i = 0; i < r.extent_count; i += 1) {
+          extents.push({ len: r.extent_len(i), lba: r.extent_lba(i) });
+        }
+        return {
+          ok: r.ok,
+          error: r.error,
+          isDir: r.is_dir,
+          infoLen: Number(r.info_len),
+          adType: r.ad_type,
+          extents,
+          embedded: r.embedded_bytes(),
+        };
+      }
+    : parseUdfFileEntryTS;
+  const findUdfEntry = wasm
+    ? (b: Uint8Array, n: string): ParsedUdfDirEntry => {
+        const r = wasm.find_udf_entry(b, n);
+        return { found: r.found, lba: r.lba, partition: r.partition, isDir: r.is_dir };
+      }
+    : findUdfEntryTS;
 
   if (file.size < 33 * ISO_BLOCK) {
     report.error = `File is only ${file.size} bytes — far smaller than any Windows 7 ISO (typically > 3 GB).`;
@@ -431,17 +726,15 @@ export async function validateWindows7Iso(file: File): Promise<IsoValidationRepo
     addCheck("eltorito", "El Torito boot record", false, "no boot record — media is not bootable");
   }
 
-  // Stage 3: root directory — BOOTMGR + SOURCES (+ BOOT/BCD).
+  // Stage 3: locate the Windows installer files. Windows media carries a
+  // UDF file system; the ISO 9660 layer is sometimes just a bridge whose
+  // directory tree is empty (real Windows 7 retail media is mastered this
+  // way). Look in the ISO 9660 tree first, then fall back to UDF.
   const rootBytes = await readRange(file, pvd.rootDirLba * pvd.blockSize, pvd.rootDirLen || ISO_BLOCK);
-  const bootmgr = findEntry(rootBytes, "BOOTMGR", pvd.blockSize);
-  addCheck(
-    "bootmgr",
-    "BOOTMGR (Windows boot manager)",
-    bootmgr.found,
-    bootmgr.found ? `present, ${bootmgr.len.toLocaleString()} bytes` : "missing",
-  );
+  let bootmgr = findEntry(rootBytes, "BOOTMGR", pvd.blockSize);
+  let bootDir = findEntry(rootBytes, "BOOT", pvd.blockSize);
+  let sourcesDir = findEntry(rootBytes, "SOURCES", pvd.blockSize);
 
-  const bootDir = findEntry(rootBytes, "BOOT", pvd.blockSize);
   let bcd: ParsedDirEntry = { found: false, lba: 0, len: 0, isDir: false };
   if (bootDir.found && bootDir.isDir) {
     const bootBytes = await readRange(
@@ -451,14 +744,7 @@ export async function validateWindows7Iso(file: File): Promise<IsoValidationRepo
     );
     bcd = findEntry(bootBytes, "BCD", pvd.blockSize);
   }
-  addCheck(
-    "boot-bcd",
-    "BOOT/BCD (boot configuration)",
-    bcd.found,
-    bcd.found ? `present, ${bcd.len.toLocaleString()} bytes` : "missing",
-  );
 
-  const sourcesDir = findEntry(rootBytes, "SOURCES", pvd.blockSize);
   let installWim: ParsedDirEntry = { found: false, lba: 0, len: 0, isDir: false };
   let bootWim: ParsedDirEntry = { found: false, lba: 0, len: 0, isDir: false };
   if (sourcesDir.found && sourcesDir.isDir) {
@@ -470,30 +756,142 @@ export async function validateWindows7Iso(file: File): Promise<IsoValidationRepo
     installWim = findEntry(sourcesBytes, "INSTALL.WIM", pvd.blockSize);
     bootWim = findEntry(sourcesBytes, "BOOT.WIM", pvd.blockSize);
   }
-  addCheck(
-    "install-wim",
-    "SOURCES/INSTALL.WIM (installer payload)",
-    installWim.found,
-    installWim.found
-      ? `present, ${(installWim.len / (1024 * 1024 * 1024)).toFixed(2)} GiB`
-      : "missing",
-  );
-  addCheck(
-    "boot-wim",
-    "SOURCES/BOOT.WIM (boot environment)",
-    bootWim.found,
-    bootWim.found ? `present, ${(bootWim.len / (1024 * 1024)).toFixed(0)} MiB` : "missing",
-  );
 
-  // Windows 7 installation media = bootable ISO 9660 + the full installer
-  // layout. A truncated file (smaller than its declared volume) never
-  // qualifies, even when every early directory entry looks right.
+  let fileLayer: "ISO 9660" | "UDF" | null =
+    bootmgr.found && bcd.found && installWim.found && bootWim.found ? "ISO 9660" : null;
+
+  // Stage 3b: UDF fallback. Windows 7 SP1 retail media (oscdimg with UDF,
+  // no ISO bridge) only lists its files here.
+  if (!fileLayer) {
+    // The anchor lives at volume sector 256 (and mirrored at the last
+    // sectors); 256 is where every real image carries it.
+    const anchorSector = await readRange(file, 256 * ISO_BLOCK, ISO_BLOCK);
+    const anchor = parseUdfAnchor(anchorSector);
+    if (anchor.found) {
+      const vds = await readRange(file, anchor.vdsLba * ISO_BLOCK, anchor.vdsLen);
+      const volume = parseUdfVolume(vds);
+      if (volume.ok) {
+        const fsdBytes = await readRange(
+          file,
+          (volume.partitionStart + volume.fsdLba) * ISO_BLOCK,
+          ISO_BLOCK,
+        );
+        const fsd = parseUdfFsd(fsdBytes);
+        if (fsd.ok && fsd.rootPartition === volume.fsdPartition) {
+          const partBase = volume.partitionStart;
+          const readFe = async (lba: number): Promise<ParsedUdfFileEntry> =>
+            parseUdfFe(await readRange(file, (partBase + lba) * ISO_BLOCK, ISO_BLOCK));
+          const dirContent = async (fe: ParsedUdfFileEntry): Promise<Uint8Array> => {
+            if (fe.adType === 3) return fe.embedded;
+            const chunks: Uint8Array[] = [];
+            for (const ext of fe.extents) {
+              chunks.push(await readRange(file, (partBase + ext.lba) * ISO_BLOCK, ext.len));
+            }
+            const total = chunks.reduce((n, c) => n + c.length, 0);
+            const out = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) {
+              out.set(c, off);
+              off += c.length;
+            }
+            return out;
+          };
+
+          const rootFe = await readFe(fsd.rootLba);
+          if (rootFe.ok && rootFe.isDir) {
+            const root = await dirContent(rootFe);
+            const udfBootmgr = findUdfEntry(root, "BOOTMGR");
+            const udfBoot = findUdfEntry(root, "BOOT");
+            const udfSources = findUdfEntry(root, "SOURCES");
+            let udfBcd: ParsedUdfDirEntry = { found: false, lba: 0, partition: 0, isDir: false };
+            let udfInstall: ParsedUdfDirEntry = { found: false, lba: 0, partition: 0, isDir: false };
+            let udfBootWim: ParsedUdfDirEntry = { found: false, lba: 0, partition: 0, isDir: false };
+
+            if (udfBoot.found && udfBoot.isDir) {
+              const bootFe = await readFe(udfBoot.lba);
+              if (bootFe.ok && bootFe.isDir) {
+                udfBcd = findUdfEntry(await dirContent(bootFe), "BCD");
+              }
+            }
+            if (udfSources.found && udfSources.isDir) {
+              const sourcesFe = await readFe(udfSources.lba);
+              if (sourcesFe.ok && sourcesFe.isDir) {
+                const sourcesContent = await dirContent(sourcesFe);
+                udfInstall = findUdfEntry(sourcesContent, "INSTALL.WIM");
+                udfBootWim = findUdfEntry(sourcesContent, "BOOT.WIM");
+              }
+            }
+
+            if (udfBootmgr.found && udfBcd.found && udfInstall.found && udfBootWim.found) {
+              fileLayer = "UDF";
+              // File sizes come from the UDF File Entries.
+              const [bm, bcdFe, iw, bw] = await Promise.all([
+                readFe(udfBootmgr.lba),
+                readFe(udfBcd.lba),
+                readFe(udfInstall.lba),
+                readFe(udfBootWim.lba),
+              ]);
+              bootmgr = {
+                found: bm.ok,
+                lba: udfBootmgr.lba,
+                len: bm.ok ? bm.infoLen : 0,
+                isDir: false,
+              };
+              bcd = { found: bcdFe.ok, lba: udfBcd.lba, len: bcdFe.ok ? bcdFe.infoLen : 0, isDir: false };
+              installWim = {
+                found: iw.ok,
+                lba: udfInstall.lba,
+                len: iw.ok ? iw.infoLen : 0,
+                isDir: false,
+              };
+              bootWim = {
+                found: bw.ok,
+                lba: udfBootWim.lba,
+                len: bw.ok ? bw.infoLen : 0,
+                isDir: false,
+              };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  addCheck("bootmgr", "BOOTMGR (Windows boot manager)", bootmgr.found, bootmgr.found
+    ? `present, ${bootmgr.len.toLocaleString()} bytes`
+    : "missing");
+  addCheck("boot-bcd", "BOOT/BCD (boot configuration)", bcd.found, bcd.found
+    ? `present, ${bcd.len.toLocaleString()} bytes`
+    : "missing");
+  addCheck("install-wim", "SOURCES/INSTALL.WIM (installer payload)", installWim.found, installWim.found
+    ? `present, ${(installWim.len / (1024 * 1024 * 1024)).toFixed(2)} GiB`
+    : "missing");
+  addCheck("boot-wim", "SOURCES/BOOT.WIM (boot environment)", bootWim.found, bootWim.found
+    ? `present, ${(bootWim.len / (1024 * 1024)).toFixed(0)} MiB`
+    : "missing");
+  addCheck(
+    "file-layer",
+    "Windows installer files",
+    fileLayer !== null,
+    fileLayer === "UDF"
+      ? "found in the UDF file system — the ISO 9660 bridge tree is empty, which is normal for Windows 7 retail media"
+      : fileLayer === "ISO 9660"
+        ? "found in the ISO 9660 file system"
+        : "not found in either the ISO 9660 or the UDF file system",
+  );
+  report.fileLayer = fileLayer;
+
+  // Windows 7 installation media = bootable image + the full installer
+  // layout in either file system. A truncated file (smaller than its
+  // declared volume) never qualifies, even when every directory entry
+  // looks right.
   report.isWindows7Media =
     pvd.found &&
     bootmgr.found &&
     bcd.found &&
     installWim.found &&
     bootWim.found &&
+    fileLayer !== null &&
     report.bootable === true &&
     report.volumeSizeBytes !== null &&
     file.size >= report.volumeSizeBytes;
