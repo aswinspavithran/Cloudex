@@ -86,16 +86,7 @@ export default function App(): JSX.Element {
       </main>
 
       <footer className="footer">
-        <span>
-          Cloudex-OS · browser-native Windows 7 via the Aero emulator ·{" "}
-          <a
-            href="https://github.com/aswinspavithran/Cloudex"
-            target="_blank"
-            rel="noreferrer"
-          >
-            source ↗
-          </a>
-        </span>
+        <span>Cloudex-OS · browser-native Windows 7 via the Aero emulator</span>
         <span className="muted small">
           Windows is a trademark of Microsoft. Cloudex-OS ships no Microsoft software.
         </span>

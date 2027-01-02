@@ -30,14 +30,6 @@ export function HomePage(): JSX.Element {
               Sign in to get started
             </Link>
           )}
-          <a
-            className="btn btn-lg"
-            href="https://github.com/aswinspavithran/Cloudex"
-            target="_blank"
-            rel="noreferrer"
-          >
-            Source on GitHub ↗
-          </a>
         </div>
       </section>
 
